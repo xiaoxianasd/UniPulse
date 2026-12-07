@@ -1,0 +1,29 @@
+<?xml version='1.0' encoding='utf-8'?>
+<widget id="org.ynu.unipulse" version="1.0.0"
+        xmlns="http://www.w3.org/ns/widgets"
+        xmlns:android="http://schemas.android.com/apk/res/android"
+        xmlns:cdv="http://cordova.apache.org/ns/1.0">
+    <name>课伴 UniPulse</name>
+    <description>
+        基于 Cordova 混合架构的大学生学业协同与校园生活共享频道 App
+    </description>
+    <author email="22351@ynu.edu.cn" href="https://cordova.apache.org">
+        UniPulse
+    </author>
+    <content src="index.html" />
+    <allow-intent href="http://*/*" />
+    <allow-intent href="https://*/*" />
+    <access origin="*" />
+
+    <preference name="Orientation" value="default" />
+    <preference name="Scheme" value="http" />
+    <preference name="Hostname" value="localhost" />
+    <preference name="StatusBarBackgroundColor" value="#f7f9fc" />
+
+    <platform name="android">
+        <preference name="AndroidXEnabled" value="true" />
+        <edit-config file="app/src/main/AndroidManifest.xml" mode="merge" target="/manifest/application">
+            <application android:usesCleartextTraffic="true" />
+        </edit-config>
+    </platform>
+</widget>

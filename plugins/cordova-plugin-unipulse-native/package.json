@@ -1,0 +1,19 @@
+{
+  "name": "cordova-plugin-unipulse-native",
+  "version": "1.0.0",
+  "description": "UniPulse native plugin: offline ML Kit Chinese OCR, course/film watermark compression, native notifications, and device diagnostics.",
+  "cordova": {
+    "id": "cordova-plugin-unipulse-native",
+    "platforms": [
+      "android"
+    ]
+  },
+  "keywords": [
+    "ecosystem:cordova",
+    "cordova-android",
+    "ocr",
+    "mlkit",
+    "unipulse"
+  ],
+  "license": "Apache-2.0"
+}

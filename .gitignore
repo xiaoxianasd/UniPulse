@@ -1,0 +1,9 @@
+**/node_modules/
+**/.gradle/
+**/__pycache__/
+report_assets/
+screenshots/
+*.docx
+*.zip
+.DS_Store
+Thumbs.db
