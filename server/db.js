@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const initSqlJs = require('sql.js');
@@ -5,6 +6,13 @@ const initSqlJs = require('sql.js');
 const DB_PATH = path.join(__dirname, 'data', 'unipulse_server.sqlite');
 
 let db = null;
+
+function hashPassword(pwd) {
+  return crypto
+    .createHash('sha256')
+    .update('unipulse_salt_v1::' + String(pwd ?? ''))
+    .digest('hex');
+}
 
 async function initDatabase() {
   const SQL = await initSqlJs();
@@ -24,6 +32,7 @@ async function initDatabase() {
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
       student_no TEXT DEFAULT '',
+      password_hash TEXT DEFAULT '',
       avatar_color TEXT DEFAULT '#25C7C1',
       avatar_text TEXT DEFAULT '同学',
       bio TEXT DEFAULT '',
@@ -155,6 +164,11 @@ async function initDatabase() {
   } catch {
     // column already exists
   }
+  try {
+    db.run("ALTER TABLE users ADD COLUMN password_hash TEXT DEFAULT ''");
+  } catch {
+    // column already exists
+  }
 
   const countRes = queryAll('SELECT COUNT(*) as cnt FROM posts');
   if (!countRes[0] || countRes[0].cnt === 0) {
@@ -164,6 +178,20 @@ async function initDatabase() {
   if (!msgCountRes[0] || msgCountRes[0].cnt === 0) {
     seedGroupMessages();
   }
+
+  // 回填旧账户默认密码哈希，并清理残留测试文案
+  const defaultPwdHash = hashPassword('123456');
+  db.run("UPDATE users SET password_hash = ? WHERE password_hash IS NULL OR password_hash = ''", [defaultPwdHash]);
+  db.run("UPDATE users SET bio = '计算机科学与技术 2024级' WHERE id = 'u_wangkai' AND bio LIKE '%移动开发期末%'");
+  db.run("UPDATE posts SET content = '刚从实验室写完代码出来，一抬头看到图书馆西门整片橘粉色云霞。祝大家这周 DDL 全部顺利通关！' WHERE id = 'post_2' AND content LIKE '%Cordova 插件%'");
+  db.run("UPDATE comments SET content = '二楼最里面那家吗？今晚晚自习结束去炫一碗。' WHERE id = 'c_7' AND content LIKE '%移动实训报告%'");
+  db.run(
+    "UPDATE shared_ddls SET course_code = 'DATA_STRUCT', course_name = '数据结构与算法', title = '红黑树与B+树综合实验代码提交', note = '附复杂度分析与边界测试报告' WHERE id = 'sddl_1' AND title LIKE '%期末报告%'"
+  );
+  db.run(
+    "UPDATE group_messages SET course_code = 'DATA_STRUCT', course_name = '数据结构与算法', ref_title = '红黑树与B+树综合实验代码提交', content = '大家记得检查红黑树删除节点的双黑调整边界条件，测试集第三组很容易挂。' WHERE id = 'gmsg_3' AND (ref_title LIKE '%期末报告%' OR content LIKE '%build-android%')"
+  );
+
   saveDatabase();
   return db;
 }
@@ -200,17 +228,18 @@ function seedInitialData() {
   const hour = 3600 * 1000;
   const day = 24 * hour;
 
+  const defaultHash = hashPassword('123456');
   const users = [
-    ['u_wangkai', '王凯', '20241060210', '#25C7C1', '凯', '计科24级 · 正在赶移动开发期末', ['MOBILE_DEV', 'OS_SYS', 'NET_COMP', 'DATA_STRUCT']],
-    ['u_linxi', '林汐', '20241060218', '#3B82F6', '汐', '熬夜画思维导图选手 / 图书馆常驻', ['MOBILE_DEV', 'OS_SYS', 'NET_COMP']],
-    ['u_chenmo', '陈默', '20241060205', '#F59E0B', '默', '食堂测评员 & 后端踩坑实录', ['OS_SYS', 'NET_COMP', 'DATA_STRUCT']],
-    ['u_zhouye', '周也', '20241060226', '#EC4899', '也', '计科早八幸存者 · 橘猫头号粉丝', ['MOBILE_DEV', 'DATA_STRUCT']]
+    ['u_wangkai', '王凯', '20241060210', defaultHash, '#25C7C1', '凯', '计算机科学与技术 2024级', ['MOBILE_DEV', 'OS_SYS', 'NET_COMP', 'DATA_STRUCT']],
+    ['u_linxi', '林汐', '20241060218', defaultHash, '#3B82F6', '汐', '熬夜画思维导图选手 / 图书馆常驻', ['MOBILE_DEV', 'OS_SYS', 'NET_COMP']],
+    ['u_chenmo', '陈默', '20241060205', defaultHash, '#F59E0B', '默', '食堂测评员 & 后端踩坑实录', ['OS_SYS', 'NET_COMP', 'DATA_STRUCT']],
+    ['u_zhouye', '周也', '20241060226', defaultHash, '#EC4899', '也', '计科早八幸存者 · 橘猫头号粉丝', ['MOBILE_DEV', 'DATA_STRUCT']]
   ];
 
   for (const u of users) {
     db.run(
-      'INSERT OR REPLACE INTO users (id, name, student_no, avatar_color, avatar_text, bio, courses_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      [u[0], u[1], u[2], u[3], u[4], u[5], JSON.stringify(u[6]), now - 7 * day]
+      'INSERT OR REPLACE INTO users (id, name, student_no, password_hash, avatar_color, avatar_text, bio, courses_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [u[0], u[1], u[2], u[3], u[4], u[5], u[6], JSON.stringify(u[7]), now - 7 * day]
     );
   }
 
@@ -229,7 +258,7 @@ function seedInitialData() {
     [
       'post_2', 'u_chenmo', '陈默', '默', '#F59E0B', 'Life.', 'life', '',
       '格物楼前傍晚五点四十五的晚霞，期末周也要好好抬头看天',
-      '刚从机房调试完 Cordova 插件出来，一抬头看到图书馆西门整片橘粉色云霞。顺手拍了一张发到共享频道，祝大家这周 DDL 全部顺利通关！',
+      '刚从实验室写完代码出来，一抬头看到图书馆西门整片橘粉色云霞。顺手拍了一张发到共享频道，祝大家这周 DDL 全部顺利通关！',
       'covers/cover-campus-dusk.png', now - 9 * hour
     ],
     [
@@ -279,7 +308,7 @@ function seedInitialData() {
     ['c_4', 'post_1', '', '', 'u_zhouye', '周也', '也', '#EC4899', 'Belady 异常那个选择题上次小测考过，FIFO 会有，LRU 不会！', 5, now - 2.5 * hour],
     ['c_5', 'post_2', '', '', 'u_zhouye', '周也', '也', '#EC4899', '这构图也太绝了，今天五点半我也去天台蹲一下～', 2, now - 7 * hour],
     ['c_6', 'post_2', 'c_5', '周也', 'u_chenmo', '陈默', '默', '#F59E0B', '建议带件外套，楼顶风还是有点凉哈哈', 1, now - 6 * hour],
-    ['c_7', 'post_3', '', '', 'u_wangkai', '王凯', '凯', '#25C7C1', '二楼最里面那家吗？今晚写完移动实训报告去炫一碗。', 2, now - 12 * hour],
+    ['c_7', 'post_3', '', '', 'u_wangkai', '王凯', '凯', '#25C7C1', '二楼最里面那家吗？今晚晚自习结束去炫一碗。', 2, now - 12 * hour],
     ['c_8', 'post_4', '', '', 'u_wangkai', '王凯', '凯', '#25C7C1', '收藏了！TIME_WAIT 等待 2MSL 这块老师说大概率出简答题。', 3, now - 18 * hour]
   ];
 
@@ -318,7 +347,7 @@ function seedInitialData() {
 
   // 预置同课共享 DDL
   const sharedDdls = [
-    ['sddl_1', 'CS2026', 'MOBILE_DEV', '移动应用开发实训', '提交《课伴 UniPulse》期末报告与完整源码打包', now + 6 * day + 9 * hour, 'high', '含 Word 纸质版双面打印 + 雨课堂压缩包上传 + AI 开发说明', 'u_linxi'],
+    ['sddl_1', 'CS2026', 'DATA_STRUCT', '数据结构与算法', '红黑树与B+树综合实验代码提交', now + 6 * day + 9 * hour, 'high', '附复杂度分析与边界测试报告', 'u_linxi'],
     ['sddl_2', 'CS2026', 'OS_SYS', '操作系统', '实验四：银行家算法模拟与进程调度对比报告', now + 18 * hour, 'urgent', '要求附测试用例截图并上传实验平台', 'u_chenmo'],
     ['sddl_3', 'CS2026', 'NET_COMP', '计算机网络', 'Wireshark TCP 三次握手抓包分析作业', now + 2 * day + 6 * hour, 'high', '标注 SEQ/ACK 序号变化与窗口大小', 'u_linxi'],
     ['sddl_4', 'CS2026', 'DATA_STRUCT', '数据结构', '期末综合设计：图最短路径 Dijkstra 演示', now + 4 * day, 'normal', 'PTA 提交通过全部测试点即可', 'u_zhouye']
@@ -423,8 +452,8 @@ function seedGroupMessages() {
     ],
     [
       'gmsg_3', 'CS2026', 'u_zhouye', '周也', '也', '#EC4899',
-      'MOBILE_DEV', '移动应用开发实训', 'ddl_card', '提交《课伴 UniPulse》期末报告与源码打包',
-      '实训这周验收前记得先跑一遍 build-android.ps1，把离线 SQLite 和 ML Kit OCR 都过一下。',
+      'DATA_STRUCT', '数据结构与算法', 'ddl_card', '红黑树与B+树综合实验代码提交',
+      '大家记得检查红黑树删除节点的双黑调整边界条件，测试集第三组很容易挂。',
       '', '', '', now - 48 * min
     ],
     [
@@ -468,5 +497,6 @@ module.exports = {
   queryAll,
   queryOne,
   runSql,
-  saveDatabase
+  saveDatabase,
+  hashPassword
 };

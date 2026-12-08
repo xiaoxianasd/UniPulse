@@ -224,10 +224,12 @@
             <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(140px, 1fr));gap:8px">
               <select v-model="ddlForm.courseCode" class="up-select">
                 <option v-for="c in courses" :key="c.id" :value="c.code || c.id">{{ c.name }}</option>
+                <option value="__CUSTOM__">+ 手动输入其它课程...</option>
               </select>
               <input v-model="ddlForm.dueStr" type="datetime-local" class="up-input" />
             </div>
-            <input v-model="ddlForm.title" type="text" class="up-input" placeholder="DDL 标题（如：操作系统实验五源码提交）" />
+            <input v-if="ddlForm.courseCode === '__CUSTOM__'" v-model="ddlForm.customCourseName" type="text" class="up-input" placeholder="输入课程名称（如：高等数学、线性代数）" />
+            <input v-model="ddlForm.title" type="text" class="up-input" placeholder="DDL 标题（如：第三次实验报告提交）" />
             <input v-model="ddlForm.note" type="text" class="up-input" placeholder="提交要求与注意事项" />
             <div style="display:flex;justify-content:flex-end">
               <button type="button" class="up-btn up-btn-primary" @click="submitSharedDdl">发布并广播提醒同课同学</button>
@@ -239,9 +241,11 @@
             <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(140px, 1fr));gap:8px">
               <select v-model="outlineForm.courseCode" class="up-select">
                 <option v-for="c in courses" :key="c.id" :value="c.code || c.id">{{ c.name }}</option>
+                <option value="__CUSTOM__">+ 手动输入其它课程...</option>
               </select>
               <input v-model="outlineForm.title" type="text" class="up-input" placeholder="大纲标题" />
             </div>
+            <input v-if="outlineForm.courseCode === '__CUSTOM__'" v-model="outlineForm.customCourseName" type="text" class="up-input" placeholder="输入课程名称（如：大学物理、概率论）" />
             <input v-model="outlineForm.summary" type="text" class="up-input" placeholder="一句话摘要（选填）" />
             <textarea v-model="outlineForm.contentMd" rows="5" class="up-textarea" placeholder="支持 # 标题、**加粗**、列表与代码片段..."></textarea>
             <div style="display:flex;justify-content:flex-end">
@@ -442,14 +446,16 @@ function defaultLocalDatetime(offsetHours) {
 }
 
 const ddlForm = reactive({
-  courseCode: props.courses[0]?.code || 'OS_SYS',
+  courseCode: props.courses[0]?.code || '__CUSTOM__',
+  customCourseName: '',
   title: '',
   dueStr: defaultLocalDatetime(30),
   note: ''
 });
 
 const outlineForm = reactive({
-  courseCode: props.courses[0]?.code || 'OS_SYS',
+  courseCode: props.courses[0]?.code || '__CUSTOM__',
+  customCourseName: '',
   title: '',
   summary: '',
   contentMd: ''
@@ -570,9 +576,9 @@ function fallbackMessages(code) {
     },
     {
       id: 'gmsg_3', group_code: 'CS2026', sender_id: 'u_zhouye', sender_name: '周也',
-      avatar_text: '也', avatar_color: '#EC4899', course_code: 'MOBILE_DEV', course_name: '移动应用开发实训',
-      msg_type: 'ddl_card', ref_title: '提交《课伴 UniPulse》期末报告与源码打包',
-      content: '实训这周验收前记得先跑一遍 build-android.ps1，把离线 SQLite 和 ML Kit OCR 都过一下。',
+      avatar_text: '也', avatar_color: '#EC4899', course_code: 'DATA_STRUCT', course_name: '数据结构与算法',
+      msg_type: 'ddl_card', ref_title: '红黑树与B+树综合实验代码提交',
+      content: '大家记得检查红黑树删除节点的双黑调整边界条件，测试集第三组很容易挂。',
       reply_to_id: '', reply_to_name: '', reply_preview: '', image_data: '', created_at: now - 48 * m
     }
   ];
@@ -920,10 +926,21 @@ async function handleLeaveGroup() {
 
 async function submitSharedDdl() {
   if (!ddlForm.title.trim()) return;
+  let courseCode = ddlForm.courseCode;
+  let courseName = courseNameOf(courseCode);
+  if (courseCode === '__CUSTOM__') {
+    const cname = ddlForm.customCourseName.trim();
+    if (!cname) {
+      emit('toast', '请填写课程名称');
+      return;
+    }
+    courseCode = cname;
+    courseName = cname;
+  }
   const dueAt = new Date(ddlForm.dueStr).getTime() || Date.now() + 24 * 3600 * 1000;
   const payload = {
-    courseCode: ddlForm.courseCode,
-    courseName: courseNameOf(ddlForm.courseCode),
+    courseCode,
+    courseName,
     title: ddlForm.title.trim(),
     dueAt,
     priority: 'high',
@@ -949,6 +966,7 @@ async function submitSharedDdl() {
   const res = await apiWithOfflineQueue('add_shared_ddl', `/api/groups/${encodeURIComponent(activeCode.value)}/ddls`, 'POST', payload);
   ddlForm.title = '';
   ddlForm.note = '';
+  ddlForm.customCourseName = '';
   showComposer.value = false;
   if (res.synced) {
     emit('toast', '已发布并实时推送给同课组员');
@@ -1018,9 +1036,20 @@ function syncToMySchedule(d) {
 
 async function submitOutline() {
   if (!outlineForm.title.trim() || !outlineForm.contentMd.trim()) return;
+  let courseCode = outlineForm.courseCode;
+  let courseName = courseNameOf(courseCode);
+  if (courseCode === '__CUSTOM__') {
+    const cname = outlineForm.customCourseName.trim();
+    if (!cname) {
+      emit('toast', '请填写课程名称');
+      return;
+    }
+    courseCode = cname;
+    courseName = cname;
+  }
   const payload = {
-    courseCode: outlineForm.courseCode,
-    courseName: courseNameOf(outlineForm.courseCode),
+    courseCode,
+    courseName,
     title: outlineForm.title.trim(),
     summary: outlineForm.summary.trim(),
     contentMd: outlineForm.contentMd.trim(),
@@ -1031,6 +1060,7 @@ async function submitOutline() {
   outlineForm.title = '';
   outlineForm.summary = '';
   outlineForm.contentMd = '';
+  outlineForm.customCourseName = '';
   showComposer.value = false;
   if (res.synced) {
     emit('toast', '复习大纲已分享到学习组');

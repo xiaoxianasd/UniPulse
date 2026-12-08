@@ -1,9 +1,67 @@
 // 端侧 Offline-First 数据存储引擎：
-// Cordova 环境优先使用 cordova-sqlite-storage 7 张关系表；浏览器 H5 自动降级至 localStorage 同构存储。
+// Cordova 环境优先使用 cordova-sqlite-storage；浏览器 H5 自动降级至 localStorage 同构存储。
 
 const LS_PREFIX = 'unipulse_db_v1_';
 let sqliteDb = null;
 let useSqlite = false;
+let activeUserId = 'u_wangkai';
+
+// 纯 JS UTF-8 SHA-256（避免非 HTTPS/旧 WebView 下 crypto.subtle 不可用，输出与服务端 Node crypto 完全一致）
+function sha256Hex(str) {
+  const bytes = new TextEncoder().encode(String(str ?? ''));
+  const words = [];
+  for (let i = 0; i < bytes.length; i++) {
+    words[i >> 2] |= bytes[i] << (24 - (i % 4) * 8);
+  }
+  const bitLen = bytes.length * 8;
+  words[bitLen >> 5] |= 0x80 << (24 - (bitLen % 32));
+  words[(((bitLen + 64) >> 9) << 4) + 15] = bitLen;
+
+  const K = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ];
+  const H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+  const W = new Array(64);
+  const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+
+  for (let i = 0; i < words.length; i += 16) {
+    for (let t = 0; t < 16; t++) W[t] = words[i + t] | 0;
+    for (let t = 16; t < 64; t++) {
+      const s0 = rotr(W[t - 15], 7) ^ rotr(W[t - 15], 18) ^ (W[t - 15] >>> 3);
+      const s1 = rotr(W[t - 2], 17) ^ rotr(W[t - 2], 19) ^ (W[t - 2] >>> 10);
+      W[t] = (W[t - 16] + s0 + W[t - 7] + s1) | 0;
+    }
+    let [a, b, c, d, e, f, g, h] = H;
+    for (let t = 0; t < 64; t++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + K[t] + W[t]) | 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) | 0;
+      h = g; g = f; f = e; e = (d + temp1) | 0;
+      d = c; c = b; b = a; a = (temp1 + temp2) | 0;
+    }
+    H[0] = (H[0] + a) | 0; H[1] = (H[1] + b) | 0; H[2] = (H[2] + c) | 0; H[3] = (H[3] + d) | 0;
+    H[4] = (H[4] + e) | 0; H[5] = (H[5] + f) | 0; H[6] = (H[6] + g) | 0; H[7] = (H[7] + h) | 0;
+  }
+  return H.map((x) => (x >>> 0).toString(16).padStart(8, '0')).join('');
+}
+
+export function hashPasswordLocal(pwd) {
+  return sha256Hex('unipulse_salt_v1::' + String(pwd ?? ''));
+}
+
+export function setActiveStorageUser(userId) {
+  activeUserId = String(userId || 'u_wangkai').trim() || 'u_wangkai';
+}
 
 function getDefaultData() {
   const now = Date.now();
@@ -42,14 +100,14 @@ function getDefaultData() {
       },
       {
         id: 'ddl_3',
-        course_id: 'MOBILE_DEV',
+        course_id: 'DATA_STRUCT',
         shared_id: 'sddl_1',
-        title: '提交《课伴 UniPulse》期末报告与源码打包',
+        title: '红黑树与B+树综合实验代码提交',
         due_at: now + 6 * day + 8 * hour,
         priority: 'high',
         completed: 0,
         completed_at: 0,
-        note: '含 Word 纸质版双面打印 + 雨课堂电子版'
+        note: '附复杂度分析与边界测试报告'
       },
       {
         id: 'ddl_4',
@@ -77,12 +135,12 @@ function getDefaultData() {
       {
         id: 'exam_2',
         course_id: 'MOBILE_DEV',
-        title: '移动应用软件开发实训项目答辩',
+        title: '移动应用软件开发综合答辩',
         exam_at: now + 7 * day + 2 * hour,
         room: '格物楼 B204 机房',
         seat: '第1组-06',
-        exam_type: '现场演示答辩',
-        memo: '携带 APK 模拟器与节点同步演示环境'
+        exam_type: '课程答辩 / 汇报',
+        memo: '准备课程项目运行环境与设计说明'
       },
       {
         id: 'exam_3',
@@ -162,10 +220,11 @@ export async function initLocalStorage() {
       useSqlite = true;
 
       const ddls = [
-        `CREATE TABLE IF NOT EXISTS courses (id TEXT PRIMARY KEY, code TEXT, name TEXT, teacher TEXT, color TEXT, location TEXT)`,
-        `CREATE TABLE IF NOT EXISTS deadlines (id TEXT PRIMARY KEY, course_id TEXT, shared_id TEXT, title TEXT, due_at INTEGER, priority TEXT, completed INTEGER, completed_at INTEGER, note TEXT, remind_before_min INTEGER DEFAULT 60)`,
-        `CREATE TABLE IF NOT EXISTS exams (id TEXT PRIMARY KEY, course_id TEXT, title TEXT, exam_at INTEGER, room TEXT, seat TEXT, exam_type TEXT, memo TEXT)`,
-        `CREATE TABLE IF NOT EXISTS course_notes (id TEXT PRIMARY KEY, course_id TEXT, title TEXT, image_path TEXT, image_data TEXT, ocr_text TEXT, tags TEXT, created_at INTEGER)`,
+        `CREATE TABLE IF NOT EXISTS local_accounts (id TEXT PRIMARY KEY, student_no TEXT, name TEXT, password_hash TEXT, avatar_color TEXT, avatar_text TEXT, bio TEXT, courses_json TEXT, created_at INTEGER)`,
+        `CREATE TABLE IF NOT EXISTS courses (id TEXT PRIMARY KEY, user_id TEXT DEFAULT 'u_wangkai', code TEXT, name TEXT, teacher TEXT, color TEXT, location TEXT)`,
+        `CREATE TABLE IF NOT EXISTS deadlines (id TEXT PRIMARY KEY, user_id TEXT DEFAULT 'u_wangkai', course_id TEXT, shared_id TEXT, title TEXT, due_at INTEGER, priority TEXT, completed INTEGER, completed_at INTEGER, note TEXT, remind_before_min INTEGER DEFAULT 60)`,
+        `CREATE TABLE IF NOT EXISTS exams (id TEXT PRIMARY KEY, user_id TEXT DEFAULT 'u_wangkai', course_id TEXT, title TEXT, exam_at INTEGER, room TEXT, seat TEXT, exam_type TEXT, memo TEXT)`,
+        `CREATE TABLE IF NOT EXISTS course_notes (id TEXT PRIMARY KEY, user_id TEXT DEFAULT 'u_wangkai', course_id TEXT, title TEXT, image_path TEXT, image_data TEXT, ocr_text TEXT, tags TEXT, created_at INTEGER)`,
         `CREATE TABLE IF NOT EXISTS posts_cache (id TEXT PRIMARY KEY, payload_json TEXT, updated_at INTEGER)`,
         `CREATE TABLE IF NOT EXISTS group_cache (key TEXT PRIMARY KEY, payload_json TEXT, updated_at INTEGER)`,
         `CREATE TABLE IF NOT EXISTS sync_queue (id TEXT PRIMARY KEY, action TEXT, endpoint TEXT, method TEXT, payload_json TEXT, created_at INTEGER)`
@@ -173,10 +232,34 @@ export async function initLocalStorage() {
       for (const sql of ddls) {
         await execSql(sql);
       }
-      try {
-        await execSql('ALTER TABLE deadlines ADD COLUMN remind_before_min INTEGER DEFAULT 60');
-      } catch {
-        // column already exists
+      for (const alterSql of [
+        "ALTER TABLE deadlines ADD COLUMN remind_before_min INTEGER DEFAULT 60",
+        "ALTER TABLE courses ADD COLUMN user_id TEXT DEFAULT 'u_wangkai'",
+        "ALTER TABLE deadlines ADD COLUMN user_id TEXT DEFAULT 'u_wangkai'",
+        "ALTER TABLE exams ADD COLUMN user_id TEXT DEFAULT 'u_wangkai'",
+        "ALTER TABLE course_notes ADD COLUMN user_id TEXT DEFAULT 'u_wangkai'"
+      ]) {
+        try {
+          await execSql(alterSql);
+        } catch {
+          // column already exists
+        }
+      }
+
+      // 默认预置账号缓存，保障离线时也能校验密码登录
+      const accCntRes = await execSql('SELECT COUNT(*) as cnt FROM local_accounts');
+      if (accCntRes.rows.item(0).cnt === 0) {
+        const defaultHash = hashPasswordLocal('123456');
+        const initAccs = [
+          ['u_wangkai', '20241060210', '王凯', defaultHash, '#25C7C1', '凯', '计算机科学与技术 2024级', ['MOBILE_DEV', 'OS_SYS', 'NET_COMP', 'DATA_STRUCT']],
+          ['u_linxi', '20241060218', '林汐', defaultHash, '#3B82F6', '汐', '熬夜画思维导图选手 / 图书馆常驻', ['MOBILE_DEV', 'OS_SYS', 'NET_COMP']]
+        ];
+        for (const a of initAccs) {
+          await execSql(
+            'INSERT OR REPLACE INTO local_accounts (id, student_no, name, password_hash, avatar_color, avatar_text, bio, courses_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [a[0], a[1], a[2], a[3], a[4], a[5], a[6], JSON.stringify(a[7]), Date.now()]
+          );
+        }
       }
 
       const cntRes = await execSql('SELECT COUNT(*) as cnt FROM courses');
@@ -184,16 +267,16 @@ export async function initLocalStorage() {
       if (cnt === 0) {
         const seed = getDefaultData();
         for (const c of seed.courses) {
-          await execSql('INSERT OR REPLACE INTO courses (id, code, name, teacher, color, location) VALUES (?, ?, ?, ?, ?, ?)', [c.id, c.code, c.name, c.teacher, c.color, c.location]);
+          await execSql('INSERT OR REPLACE INTO courses (id, user_id, code, name, teacher, color, location) VALUES (?, ?, ?, ?, ?, ?, ?)', [c.id, 'u_wangkai', c.code, c.name, c.teacher, c.color, c.location]);
         }
         for (const d of seed.deadlines) {
-          await execSql('INSERT OR REPLACE INTO deadlines (id, course_id, shared_id, title, due_at, priority, completed, completed_at, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', [d.id, d.course_id, d.shared_id, d.title, d.due_at, d.priority, d.completed, d.completed_at, d.note]);
+          await execSql('INSERT OR REPLACE INTO deadlines (id, user_id, course_id, shared_id, title, due_at, priority, completed, completed_at, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [d.id, 'u_wangkai', d.course_id, d.shared_id, d.title, d.due_at, d.priority, d.completed, d.completed_at, d.note]);
         }
         for (const e of seed.exams) {
-          await execSql('INSERT OR REPLACE INTO exams (id, course_id, title, exam_at, room, seat, exam_type, memo) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [e.id, e.course_id, e.title, e.exam_at, e.room, e.seat, e.exam_type, e.memo]);
+          await execSql('INSERT OR REPLACE INTO exams (id, user_id, course_id, title, exam_at, room, seat, exam_type, memo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', [e.id, 'u_wangkai', e.course_id, e.title, e.exam_at, e.room, e.seat, e.exam_type, e.memo]);
         }
         for (const n of seed.course_notes) {
-          await execSql('INSERT OR REPLACE INTO course_notes (id, course_id, title, image_path, image_data, ocr_text, tags, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [n.id, n.course_id, n.title, n.image_path, n.image_data, n.ocr_text, n.tags, n.created_at]);
+          await execSql('INSERT OR REPLACE INTO course_notes (id, user_id, course_id, title, image_path, image_data, ocr_text, tags, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', [n.id, 'u_wangkai', n.course_id, n.title, n.image_path, n.image_data, n.ocr_text, n.tags, n.created_at]);
         }
       }
       return { engine: 'sqlite' };
@@ -203,12 +286,19 @@ export async function initLocalStorage() {
     }
   }
 
-  // Web H5 / 降级初始化 localStorage 种子数据
+  // Web H5 / 降级初始化 localStorage 种子数据（归属默认账号 u_wangkai，新注册账号各自隔离空白起步）
   const seed = getDefaultData();
-  if (!localStorage.getItem(LS_PREFIX + 'courses')) lsSet('courses', seed.courses);
-  if (!localStorage.getItem(LS_PREFIX + 'deadlines')) lsSet('deadlines', seed.deadlines);
-  if (!localStorage.getItem(LS_PREFIX + 'exams')) lsSet('exams', seed.exams);
-  if (!localStorage.getItem(LS_PREFIX + 'course_notes')) lsSet('course_notes', seed.course_notes);
+  if (!localStorage.getItem(LS_PREFIX + 'local_accounts')) {
+    const defaultHash = hashPasswordLocal('123456');
+    lsSet('local_accounts', [
+      { id: 'u_wangkai', student_no: '20241060210', name: '王凯', password_hash: defaultHash, avatar_color: '#25C7C1', avatar_text: '凯', bio: '计算机科学与技术 2024级', courses: ['MOBILE_DEV', 'OS_SYS', 'NET_COMP', 'DATA_STRUCT'], created_at: Date.now() },
+      { id: 'u_linxi', student_no: '20241060218', name: '林汐', password_hash: defaultHash, avatar_color: '#3B82F6', avatar_text: '汐', bio: '熬夜画思维导图选手 / 图书馆常驻', courses: ['MOBILE_DEV', 'OS_SYS', 'NET_COMP'], created_at: Date.now() }
+    ]);
+  }
+  if (!localStorage.getItem(LS_PREFIX + 'courses')) lsSet('courses', seed.courses.map((c) => ({ ...c, user_id: 'u_wangkai' })));
+  if (!localStorage.getItem(LS_PREFIX + 'deadlines')) lsSet('deadlines', seed.deadlines.map((d) => ({ ...d, user_id: 'u_wangkai' })));
+  if (!localStorage.getItem(LS_PREFIX + 'exams')) lsSet('exams', seed.exams.map((e) => ({ ...e, user_id: 'u_wangkai' })));
+  if (!localStorage.getItem(LS_PREFIX + 'course_notes')) lsSet('course_notes', seed.course_notes.map((n) => ({ ...n, user_id: 'u_wangkai' })));
   if (!localStorage.getItem(LS_PREFIX + 'posts_cache')) lsSet('posts_cache', []);
   if (!localStorage.getItem(LS_PREFIX + 'group_cache')) lsSet('group_cache', {});
   if (!localStorage.getItem(LS_PREFIX + 'sync_queue')) lsSet('sync_queue', []);
@@ -219,131 +309,269 @@ export function getStorageEngineName() {
   return useSqlite ? 'SQLite (cordova-sqlite-storage)' : 'Web localStorage (同构降级)';
 }
 
+// ==================== Local Accounts (Offline Auth) ====================
+function normalizeLocalAccRow(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    student_no: row.student_no || '',
+    name: row.name,
+    password_hash: row.password_hash || '',
+    avatar_color: row.avatar_color || '#25C7C1',
+    avatar_text: row.avatar_text || (row.name || '友').slice(-1),
+    bio: row.bio || '',
+    courses: Array.isArray(row.courses) ? row.courses : JSON.parse(row.courses_json || '[]'),
+    created_at: row.created_at || Date.now()
+  };
+}
+
+export async function upsertLocalAccount(acc) {
+  if (!acc || !acc.id) return;
+  const normalized = normalizeLocalAccRow(acc);
+  if (useSqlite) {
+    const res = await execSql('SELECT password_hash FROM local_accounts WHERE id = ?', [normalized.id]);
+    const existingHash = res.rows.length > 0 ? res.rows.item(0).password_hash : '';
+    const pwdHash = normalized.password_hash || existingHash || hashPasswordLocal('123456');
+    await execSql(
+      'INSERT OR REPLACE INTO local_accounts (id, student_no, name, password_hash, avatar_color, avatar_text, bio, courses_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [
+        normalized.id, normalized.student_no, normalized.name, pwdHash,
+        normalized.avatar_color, normalized.avatar_text, normalized.bio,
+        JSON.stringify(normalized.courses || []), normalized.created_at
+      ]
+    );
+    return;
+  }
+  const list = lsGet('local_accounts', []);
+  const idx = list.findIndex((a) => a.id === normalized.id);
+  const existingHash = idx >= 0 ? list[idx].password_hash : '';
+  const merged = { ...normalized, password_hash: normalized.password_hash || existingHash || hashPasswordLocal('123456') };
+  if (idx >= 0) list[idx] = merged;
+  else list.push(merged);
+  lsSet('local_accounts', list);
+}
+
+export async function registerLocalAccount({ account, password, name, bio, avatarColor, courses }) {
+  const cleanAccount = String(account || '').trim();
+  const cleanName = String(name || '').trim();
+  const cleanPwd = String(password || '');
+  if (cleanAccount.length < 3) throw new Error('学号或登录账号至少 3 个字符');
+  if (!cleanName) throw new Error('请填写姓名或昵称');
+  if (cleanPwd.length < 6) throw new Error('密码长度至少需要 6 位');
+
+  if (useSqlite) {
+    const dup = await execSql('SELECT id FROM local_accounts WHERE student_no = ?', [cleanAccount]);
+    if (dup.rows.length > 0) throw new Error('该学号/账号已在本机注册，请直接登录');
+  } else {
+    const list = lsGet('local_accounts', []);
+    if (list.some((a) => a.student_no === cleanAccount)) {
+      throw new Error('该学号/账号已在本机注册，请直接登录');
+    }
+  }
+
+  const acc = {
+    id: `u_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    student_no: cleanAccount,
+    name: cleanName,
+    password_hash: hashPasswordLocal(cleanPwd),
+    avatar_color: avatarColor || '#25C7C1',
+    avatar_text: cleanName.slice(-1),
+    bio: String(bio || '').trim() || 'UniPulse 校园用户',
+    courses: Array.isArray(courses) ? courses : [],
+    created_at: Date.now()
+  };
+  await upsertLocalAccount(acc);
+  const { password_hash, ...safeUser } = acc;
+  return { user: safeUser, passwordHash: password_hash };
+}
+
+export async function verifyLocalSignin(account, password) {
+  const cleanAccount = String(account || '').trim();
+  const cleanPwd = String(password || '');
+  let found = null;
+  if (useSqlite) {
+    const res = await execSql('SELECT * FROM local_accounts WHERE student_no = ? OR name = ? LIMIT 1', [cleanAccount, cleanAccount]);
+    if (res.rows.length > 0) found = normalizeLocalAccRow(res.rows.item(0));
+  } else {
+    const list = lsGet('local_accounts', []);
+    const raw = list.find((a) => a.student_no === cleanAccount || a.name === cleanAccount);
+    if (raw) found = normalizeLocalAccRow(raw);
+  }
+  if (!found) {
+    throw new Error('离线缓存中未找到该账号，请联网登录或先注册');
+  }
+  if (found.password_hash !== hashPasswordLocal(cleanPwd)) {
+    throw new Error('密码错误，请重新输入');
+  }
+  const { password_hash, ...safeUser } = found;
+  return safeUser;
+}
+
+export async function changeLocalPassword(userId, oldPassword, newPassword) {
+  const newHash = hashPasswordLocal(newPassword);
+  const oldHash = hashPasswordLocal(oldPassword);
+  if (useSqlite) {
+    const res = await execSql('SELECT * FROM local_accounts WHERE id = ?', [userId]);
+    if (res.rows.length > 0) {
+      const row = res.rows.item(0);
+      if (row.password_hash && row.password_hash !== oldHash) {
+        throw new Error('当前密码不正确');
+      }
+      await execSql('UPDATE local_accounts SET password_hash = ? WHERE id = ?', [newHash, userId]);
+    }
+    return newHash;
+  }
+  const list = lsGet('local_accounts', []);
+  const idx = list.findIndex((a) => a.id === userId);
+  if (idx >= 0) {
+    if (list[idx].password_hash && list[idx].password_hash !== oldHash) {
+      throw new Error('当前密码不正确');
+    }
+    list[idx].password_hash = newHash;
+    lsSet('local_accounts', list);
+  }
+  return newHash;
+}
+
 // ==================== Courses ====================
 export async function listCourses() {
   if (useSqlite) {
-    return rowsToArray(await execSql('SELECT * FROM courses'));
+    return rowsToArray(await execSql("SELECT * FROM courses WHERE COALESCE(NULLIF(user_id, ''), 'u_wangkai') = ?", [activeUserId]));
   }
-  return lsGet('courses', []);
+  return lsGet('courses', []).filter((c) => (c.user_id || 'u_wangkai') === activeUserId);
 }
 
 export async function saveCourse(course) {
+  const uid = course.user_id || activeUserId;
   if (useSqlite) {
-    await execSql('INSERT OR REPLACE INTO courses (id, code, name, teacher, color, location) VALUES (?, ?, ?, ?, ?, ?)', [
-      course.id, course.code || course.id, course.name, course.teacher || '', course.color || '#25C7C1', course.location || ''
+    await execSql('INSERT OR REPLACE INTO courses (id, user_id, code, name, teacher, color, location) VALUES (?, ?, ?, ?, ?, ?, ?)', [
+      course.id, uid, course.code || course.id, course.name, course.teacher || '', course.color || '#25C7C1', course.location || ''
     ]);
     return;
   }
+  const row = { ...course, user_id: uid };
   const list = lsGet('courses', []);
-  const idx = list.findIndex((c) => c.id === course.id);
-  if (idx >= 0) list[idx] = course;
-  else list.push(course);
+  const idx = list.findIndex((c) => c.id === row.id);
+  if (idx >= 0) list[idx] = row;
+  else list.push(row);
   lsSet('courses', list);
 }
 
 export async function deleteCourse(id) {
   if (useSqlite) {
-    await execSql('DELETE FROM courses WHERE id = ?', [id]);
+    await execSql("DELETE FROM courses WHERE id = ? AND COALESCE(NULLIF(user_id, ''), 'u_wangkai') = ?", [id, activeUserId]);
     return;
   }
-  lsSet('courses', lsGet('courses', []).filter((c) => c.id !== id));
+  lsSet('courses', lsGet('courses', []).filter((c) => !(c.id === id && (c.user_id || 'u_wangkai') === activeUserId)));
 }
 
 // ==================== Deadlines ====================
 export async function listDeadlines() {
   if (useSqlite) {
-    return rowsToArray(await execSql('SELECT * FROM deadlines ORDER BY completed ASC, due_at ASC'));
+    return rowsToArray(await execSql("SELECT * FROM deadlines WHERE COALESCE(NULLIF(user_id, ''), 'u_wangkai') = ? ORDER BY completed ASC, due_at ASC", [activeUserId]));
   }
-  return lsGet('deadlines', []).sort((a, b) => (a.completed - b.completed) || (a.due_at - b.due_at));
+  return lsGet('deadlines', [])
+    .filter((d) => (d.user_id || 'u_wangkai') === activeUserId)
+    .sort((a, b) => (a.completed - b.completed) || (a.due_at - b.due_at));
 }
 
 export async function saveDeadline(d) {
+  const uid = d.user_id || activeUserId;
   if (useSqlite) {
     await execSql(
-      'INSERT OR REPLACE INTO deadlines (id, course_id, shared_id, title, due_at, priority, completed, completed_at, note, remind_before_min) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT OR REPLACE INTO deadlines (id, user_id, course_id, shared_id, title, due_at, priority, completed, completed_at, note, remind_before_min) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
-        d.id, d.course_id || '', d.shared_id || '', d.title, d.due_at,
+        d.id, uid, d.course_id || '', d.shared_id || '', d.title, d.due_at,
         d.priority || 'high', d.completed ? 1 : 0, d.completed_at || 0,
         d.note || '', Number(d.remind_before_min ?? 60)
       ]
     );
     return;
   }
+  const row = { ...d, user_id: uid };
   const list = lsGet('deadlines', []);
-  const idx = list.findIndex((item) => item.id === d.id);
-  if (idx >= 0) list[idx] = d;
-  else list.unshift(d);
+  const idx = list.findIndex((item) => item.id === row.id);
+  if (idx >= 0) list[idx] = row;
+  else list.unshift(row);
   lsSet('deadlines', list);
 }
 
 export async function deleteDeadline(id) {
   if (useSqlite) {
-    await execSql('DELETE FROM deadlines WHERE id = ?', [id]);
+    await execSql("DELETE FROM deadlines WHERE id = ? AND COALESCE(NULLIF(user_id, ''), 'u_wangkai') = ?", [id, activeUserId]);
     return;
   }
-  lsSet('deadlines', lsGet('deadlines', []).filter((d) => d.id !== id));
+  lsSet('deadlines', lsGet('deadlines', []).filter((d) => !(d.id === id && (d.user_id || 'u_wangkai') === activeUserId)));
 }
 
 // ==================== Exams ====================
 export async function listExams() {
   if (useSqlite) {
-    return rowsToArray(await execSql('SELECT * FROM exams ORDER BY exam_at ASC'));
+    return rowsToArray(await execSql("SELECT * FROM exams WHERE COALESCE(NULLIF(user_id, ''), 'u_wangkai') = ? ORDER BY exam_at ASC", [activeUserId]));
   }
-  return lsGet('exams', []).sort((a, b) => a.exam_at - b.exam_at);
+  return lsGet('exams', [])
+    .filter((e) => (e.user_id || 'u_wangkai') === activeUserId)
+    .sort((a, b) => a.exam_at - b.exam_at);
 }
 
 export async function saveExam(e) {
+  const uid = e.user_id || activeUserId;
   if (useSqlite) {
     await execSql(
-      'INSERT OR REPLACE INTO exams (id, course_id, title, exam_at, room, seat, exam_type, memo) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      [e.id, e.course_id || '', e.title, e.exam_at, e.room || '', e.seat || '', e.exam_type || '闭卷笔试', e.memo || '']
+      'INSERT OR REPLACE INTO exams (id, user_id, course_id, title, exam_at, room, seat, exam_type, memo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [e.id, uid, e.course_id || '', e.title, e.exam_at, e.room || '', e.seat || '', e.exam_type || '闭卷笔试', e.memo || '']
     );
     return;
   }
+  const row = { ...e, user_id: uid };
   const list = lsGet('exams', []);
-  const idx = list.findIndex((item) => item.id === e.id);
-  if (idx >= 0) list[idx] = e;
-  else list.push(e);
+  const idx = list.findIndex((item) => item.id === row.id);
+  if (idx >= 0) list[idx] = row;
+  else list.push(row);
   lsSet('exams', list);
 }
 
 export async function deleteExam(id) {
   if (useSqlite) {
-    await execSql('DELETE FROM exams WHERE id = ?', [id]);
+    await execSql("DELETE FROM exams WHERE id = ? AND COALESCE(NULLIF(user_id, ''), 'u_wangkai') = ?", [id, activeUserId]);
     return;
   }
-  lsSet('exams', lsGet('exams', []).filter((e) => e.id !== id));
+  lsSet('exams', lsGet('exams', []).filter((e) => !(e.id === id && (e.user_id || 'u_wangkai') === activeUserId)));
 }
 
 // ==================== Course Notes & OCR ====================
 export async function listCourseNotes() {
   if (useSqlite) {
-    return rowsToArray(await execSql('SELECT * FROM course_notes ORDER BY created_at DESC'));
+    return rowsToArray(await execSql("SELECT * FROM course_notes WHERE COALESCE(NULLIF(user_id, ''), 'u_wangkai') = ? ORDER BY created_at DESC", [activeUserId]));
   }
-  return lsGet('course_notes', []).sort((a, b) => b.created_at - a.created_at);
+  return lsGet('course_notes', [])
+    .filter((n) => (n.user_id || 'u_wangkai') === activeUserId)
+    .sort((a, b) => b.created_at - a.created_at);
 }
 
 export async function saveCourseNote(n) {
+  const uid = n.user_id || activeUserId;
   if (useSqlite) {
     await execSql(
-      'INSERT OR REPLACE INTO course_notes (id, course_id, title, image_path, image_data, ocr_text, tags, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      [n.id, n.course_id, n.title, n.image_path || '', n.image_data || '', n.ocr_text || '', n.tags || '', n.created_at || Date.now()]
+      'INSERT OR REPLACE INTO course_notes (id, user_id, course_id, title, image_path, image_data, ocr_text, tags, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [n.id, uid, n.course_id, n.title, n.image_path || '', n.image_data || '', n.ocr_text || '', n.tags || '', n.created_at || Date.now()]
     );
     return;
   }
+  const row = { ...n, user_id: uid };
   const list = lsGet('course_notes', []);
-  const idx = list.findIndex((item) => item.id === n.id);
-  if (idx >= 0) list[idx] = n;
-  else list.unshift(n);
+  const idx = list.findIndex((item) => item.id === row.id);
+  if (idx >= 0) list[idx] = row;
+  else list.unshift(row);
   lsSet('course_notes', list);
 }
 
 export async function deleteCourseNote(id) {
   if (useSqlite) {
-    await execSql('DELETE FROM course_notes WHERE id = ?', [id]);
+    await execSql("DELETE FROM course_notes WHERE id = ? AND COALESCE(NULLIF(user_id, ''), 'u_wangkai') = ?", [id, activeUserId]);
     return;
   }
-  lsSet('course_notes', lsGet('course_notes', []).filter((n) => n.id !== id));
+  lsSet('course_notes', lsGet('course_notes', []).filter((n) => !(n.id === id && (n.user_id || 'u_wangkai') === activeUserId)));
 }
 
 // ==================== Posts & Group Cache ====================

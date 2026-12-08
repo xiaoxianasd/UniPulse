@@ -1,18 +1,23 @@
 <template>
   <div class="unipulse-root">
-    <!-- 1. 超大三层视差制图背景（Depth：远景衬线水印+斜切白刃 / 中景钴蓝笛卡尔轴） -->
+    <!-- 1. 超大三层视差制图背景 -->
     <SpatialCanvasBg ref="bgRef" />
 
-    <!-- 2. 左上角硬朗双格导航条 + 深色亚克力垂直抽拉轨 -->
-    <TopLeftNavCapsule
-      ref="navRef"
-      :active-view="activeView"
-      :search-query="searchQuery"
-      @navigate="handleNavigate"
-      @compose="openNewPostModal"
-      @update:search-query="searchQuery = $event"
-      @refresh="handleManualRefresh"
-    />
+    <!-- 未登录态：真实账号密码登录与注册界面 -->
+    <AuthView v-if="!currentUser" @authenticated="handleAuthenticated" @toast="showToast" />
+
+    <!-- 已登录态：完整应用视图 -->
+    <template v-else>
+      <!-- 2. 左上角硬朗双格导航条 + 深色亚克力垂直抽拉轨 -->
+      <TopLeftNavCapsule
+        ref="navRef"
+        :active-view="activeView"
+        :search-query="searchQuery"
+        @navigate="handleNavigate"
+        @compose="openNewPostModal"
+        @update:search-query="searchQuery = $event"
+        @refresh="handleManualRefresh"
+      />
 
     <!-- 3. 右上角 MT-6/MT-7 关卡签式扁长果冻条 -->
     <RightTaskPopup
@@ -209,6 +214,7 @@
       :exams="exams"
       :notes="notes"
       @close="activeView = 'channel'"
+      @add-course="handleSaveCourse"
       @add-ddl="handleAddDdl"
       @toggle-ddl="handleToggleDdl"
       @delete-ddl="handleDeleteDdl"
@@ -224,7 +230,7 @@
       :notes="notes"
       :initial-course-id="coursewareCourseId"
       @close="activeView = 'channel'"
-      @add-course="handleAddCourse"
+      @add-course="handleSaveCourse"
       @delete-course="handleDeleteCourse"
       @save-note="handleSaveNote"
       @delete-note="handleDeleteNote"
@@ -258,8 +264,10 @@
       :sync-queue-count="syncQueueCount"
       :ws-connected="wsConnected"
       @close="activeView = 'channel'"
-      @switch-user="handleSwitchUser"
+      @logout="handleLogout"
       @update-profile="handleUpdateProfile"
+      @save-course="handleSaveCourse"
+      @delete-course="handleDeleteCourse"
       @toggle-user-course="handleToggleUserCourse"
       @update-server-url="handleServerUrlUpdated"
       @flush-sync="handleFlushSync"
@@ -270,6 +278,7 @@
 
     <!-- 全局图片放大预览灯箱 -->
     <ImageLightbox :src="lightbox.src" :title="lightbox.title" @close="closeLightbox" />
+    </template>
 
     <!-- 全局轻量 Toast -->
     <div v-if="toastMsg" class="up-toast">{{ toastMsg }}</div>
@@ -278,6 +287,7 @@
 
 <script setup>
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import AuthView from './components/AuthView.vue';
 import BottomLeftFilterOrb from './components/BottomLeftFilterOrb.vue';
 import ComposePostModal from './components/ComposePostModal.vue';
 import CoursewarePanel from './components/CoursewarePanel.vue';
@@ -317,26 +327,20 @@ import {
   saveCourseNote,
   saveDeadline,
   saveExam,
-  setGroupCache
+  setActiveStorageUser,
+  setGroupCache,
+  upsertLocalAccount
 } from './services/storage.js';
 import { formatRelativeTime } from './utils/time.js';
 
-const USER_KEY = 'unipulse_current_user';
+const AUTH_SESSION_KEY = 'unipulse_auth_session_v2';
 
 function loadInitialUser() {
   try {
-    const raw = localStorage.getItem(USER_KEY);
+    const raw = localStorage.getItem(AUTH_SESSION_KEY);
     if (raw) return JSON.parse(raw);
   } catch {}
-  return {
-    id: 'u_wangkai',
-    name: '王凯',
-    student_no: '20241060210',
-    avatar_text: '凯',
-    avatar_color: '#25C7C1',
-    bio: '计科24级 · 正在赶移动开发期末',
-    courses: ['MOBILE_DEV', 'OS_SYS', 'NET_COMP', 'DATA_STRUCT']
-  };
+  return null;
 }
 
 // 内置同构离线保底帖子，确保纯单机首屏同样惊艳
@@ -433,7 +437,7 @@ const deadlines = ref([]);
 const exams = ref([]);
 const notes = ref([]);
 const posts = ref([]);
-const followingIds = ref(new Set(['u_linxi', 'u_chenmo']));
+const followingIds = ref(new Set());
 
 const selectedPost = ref(null);
 const selectedOriginRect = ref(null);
@@ -493,14 +497,14 @@ function showToast(msg) {
 const filterCounts = computed(() => ({
   all: posts.value.length,
   liked: posts.value.filter((p) => p.liked_by_me).length,
-  following: posts.value.filter((p) => p.author_followed || p.author_id === currentUser.value.id).length,
+  following: posts.value.filter((p) => p.author_followed || p.author_id === currentUser.value?.id).length,
   study: posts.value.filter((p) => p.category === 'study').length
 }));
 
 const displayedPosts = computed(() => {
   let list = posts.value;
   if (feedFilter.value === 'liked') list = list.filter((p) => p.liked_by_me);
-  else if (feedFilter.value === 'following') list = list.filter((p) => p.author_followed || p.author_id === currentUser.value.id);
+  else if (feedFilter.value === 'following') list = list.filter((p) => p.author_followed || p.author_id === currentUser.value?.id);
   else if (feedFilter.value === 'study') list = list.filter((p) => p.category === 'study');
 
   const kw = searchQuery.value.trim().toLowerCase();
@@ -551,6 +555,7 @@ async function loadLocalState() {
 }
 
 async function fetchPosts() {
+  if (!currentUser.value) return;
   try {
     const res = await apiRequest(`/api/posts?userId=${encodeURIComponent(currentUser.value.id)}&filter=all`);
     posts.value = res.posts || [];
@@ -942,19 +947,67 @@ async function handleShareDdlCheckin(ddl) {
   activeView.value = 'channel';
 }
 
-// ==================== 课件整理与 OCR ====================
-async function handleAddCourse(course) {
-  await saveCourse(course);
+// ==================== 课程管理、课件整理与 OCR ====================
+async function syncUserProfileToCloud(userObj, queueAction = 'update_courses') {
+  if (!userObj) return { synced: false };
+  localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(userObj));
+  await upsertLocalAccount(userObj);
+  const res = await apiWithOfflineQueue(queueAction, '/api/auth/login', 'POST', {
+    id: userObj.id,
+    name: userObj.name,
+    studentNo: userObj.student_no,
+    avatarColor: userObj.avatar_color,
+    avatarText: userObj.avatar_text,
+    bio: userObj.bio,
+    courses: userObj.courses || []
+  });
+  await refreshQueueCount();
+  return res;
+}
+
+async function handleSaveCourse(course) {
+  const cleanName = String(course?.name || '').trim();
+  if (!cleanName) return;
+  const existed = courses.value.some((c) => c.id === course.id);
+  const fullCourse = {
+    id: course.id || `COURSE_${Date.now().toString(36).toUpperCase()}`,
+    code: course.code || course.id || `COURSE_${Date.now().toString(36).toUpperCase()}`,
+    name: cleanName,
+    teacher: String(course.teacher || '').trim(),
+    color: course.color || '#1A5CFF',
+    location: String(course.location || '').trim(),
+    user_id: currentUser.value?.id || 'u_wangkai'
+  };
+  await saveCourse(fullCourse);
   courses.value = await listCourses();
-  showToast(`已新增课程「${course.name}」`);
+
+  // 新增课程时自动加入当前用户的同课提醒列表
+  if (!existed && currentUser.value) {
+    const curCourses = new Set(currentUser.value.courses || []);
+    const key = fullCourse.code || fullCourse.id;
+    if (!curCourses.has(key)) {
+      curCourses.add(key);
+      currentUser.value = { ...currentUser.value, courses: Array.from(curCourses) };
+      await syncUserProfileToCloud(currentUser.value, 'update_courses');
+    }
+  }
+  showToast(existed ? `已更新课程「${cleanName}」` : `已添加课程「${cleanName}」`);
 }
 
 async function handleDeleteCourse(courseId) {
-  const ok = await nativeConfirm('移除课程分类', '确定移除该课程分类吗？（已保存课件仍可在全部课程中查看）');
+  const target = courses.value.find((c) => c.id === courseId);
+  const ok = await nativeConfirm('删除课程', `确定删除「${target?.name || '该课程'}」吗？（已记录的日程或笔记不会丢失）`);
   if (!ok) return;
   await deleteCourse(courseId);
   courses.value = await listCourses();
-  showToast('已移除课程分类');
+  if (currentUser.value) {
+    const curCourses = new Set(currentUser.value.courses || []);
+    curCourses.delete(target?.code || courseId);
+    curCourses.delete(courseId);
+    currentUser.value = { ...currentUser.value, courses: Array.from(curCourses) };
+    await syncUserProfileToCloud(currentUser.value, 'update_courses');
+  }
+  showToast('已移除课程');
 }
 
 async function handleSaveNote(note) {
@@ -1017,66 +1070,69 @@ async function handleCollectOutlineNote(note) {
   showToast('已收藏到「课件整理」对应课程下！');
 }
 
-// ==================== 我的 & 离线同步 ====================
-async function handleSwitchUser(preset) {
-  currentUser.value = { ...preset };
-  localStorage.setItem(USER_KEY, JSON.stringify(currentUser.value));
-  try {
-    await apiRequest('/api/auth/login', {
-      method: 'POST',
-      body: {
-        id: preset.id,
-        name: preset.name,
-        studentNo: preset.student_no,
-        avatarColor: preset.avatar_color,
-        avatarText: preset.avatar_text,
-        bio: preset.bio,
-        courses: preset.courses
-      }
-    });
-  } catch {}
+// ==================== 登录、注册、注销与个人中心 ====================
+async function handleAuthenticated(user) {
+  currentUser.value = { ...user };
+  localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(currentUser.value));
+  setActiveStorageUser(user.id);
+  activeView.value = 'channel';
+  feedFilter.value = 'all';
+  selectedPost.value = null;
+  searchQuery.value = '';
+  await loadLocalState();
   await fetchPosts();
-  showToast(`已切换为「${preset.name}」`);
+  if (!wsClient) {
+    setupSocket();
+  } else {
+    wsClient.reconnect();
+  }
+  for (const d of deadlines.value) {
+    await syncDeadlineAlarm(d);
+  }
+  for (const ex of exams.value) {
+    await syncExamAlarm(ex);
+  }
+  await checkUpcomingReminders();
+  showToast(`欢迎回来，${user.name}`);
+}
+
+async function handleLogout() {
+  const ok = await nativeConfirm('退出登录', '确定退出当前账号吗？本地课程、日程与笔记数据将按账号安全保留。');
+  if (!ok) return;
+  localStorage.removeItem(AUTH_SESSION_KEY);
+  currentUser.value = null;
+  activeView.value = 'channel';
+  selectedPost.value = null;
+  composeOpen.value = false;
+  closeLightbox();
+  courses.value = [];
+  deadlines.value = [];
+  exams.value = [];
+  notes.value = [];
+  posts.value = [];
+  showToast('已退出登录');
 }
 
 async function handleUpdateProfile(updated) {
+  if (!currentUser.value) return;
   const merged = {
     ...currentUser.value,
     ...updated,
     avatar_text: (updated.avatar_text || updated.name || '友').trim().slice(-1)
   };
   currentUser.value = merged;
-  localStorage.setItem(USER_KEY, JSON.stringify(merged));
-  const res = await apiWithOfflineQueue('update_profile', '/api/auth/login', 'POST', {
-    id: merged.id,
-    name: merged.name,
-    studentNo: merged.student_no,
-    avatarColor: merged.avatar_color,
-    avatarText: merged.avatar_text,
-    bio: merged.bio,
-    courses: merged.courses
-  });
-  await refreshQueueCount();
+  const res = await syncUserProfileToCloud(merged, 'update_profile');
   showToast(res.synced ? '个人资料已更新并同步云端' : '个人资料已保存至本地');
 }
 
 async function handleToggleUserCourse(courseCode) {
+  if (!currentUser.value) return;
   const cur = new Set(currentUser.value.courses || []);
   if (cur.has(courseCode)) cur.delete(courseCode);
   else cur.add(courseCode);
   currentUser.value = { ...currentUser.value, courses: Array.from(cur) };
-  localStorage.setItem(USER_KEY, JSON.stringify(currentUser.value));
-  await apiWithOfflineQueue('update_courses', '/api/auth/login', 'POST', {
-    id: currentUser.value.id,
-    name: currentUser.value.name,
-    studentNo: currentUser.value.student_no,
-    avatarColor: currentUser.value.avatar_color,
-    avatarText: currentUser.value.avatar_text,
-    bio: currentUser.value.bio,
-    courses: currentUser.value.courses
-  });
-  await refreshQueueCount();
-  showToast('已更新本学期选修课程');
+  await syncUserProfileToCloud(currentUser.value, 'update_courses');
+  showToast('已更新同课提醒配置');
 }
 
 function handleServerUrlUpdated(url) {
@@ -1119,7 +1175,8 @@ async function handleImportBackup(backup) {
     const counts = await restoreBackupData(backup);
     if (backup.user && backup.user.id && backup.user.name) {
       currentUser.value = { ...backup.user };
-      localStorage.setItem(USER_KEY, JSON.stringify(currentUser.value));
+      localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(currentUser.value));
+      setActiveStorageUser(currentUser.value.id);
     }
     await loadLocalState();
     for (const d of deadlines.value) {
@@ -1139,6 +1196,7 @@ function setupSocket() {
   wsClient = connectRealtimeSocket(
     async (msg) => {
       if (msg.type === 'shared_ddl_remind' || msg.type === 'shared_ddl_created') {
+        if (!currentUser.value) return;
         const p = msg.payload || {};
         const myCourses = currentUser.value.courses || [];
         const matchSameCourse = myCourses.includes(p.course_code || p.courseCode);
@@ -1186,7 +1244,7 @@ function setupSocket() {
       } else if (msg.type === 'group_message_created') {
         const m = msg.payload;
         studyGroupRef.value?.appendIncomingMessage?.(m);
-        if (m && m.sender_id !== currentUser.value.id) {
+        if (m && currentUser.value && m.sender_id !== currentUser.value.id) {
           if (activeView.value !== 'groups') {
             showToast(`[#${m.group_code} 群聊] ${m.sender_name}：${String(m.content || '').slice(0, 22)}`);
           }
@@ -1215,6 +1273,15 @@ let unsubUrlResolved = null;
 
 function onAndroidBackButton(e) {
   e.preventDefault();
+  if (!currentUser.value) {
+    const now = Date.now();
+    if (now - lastBackPressTs < 2000) navigator.app?.exitApp?.();
+    else {
+      lastBackPressTs = now;
+      showToast('再按一次返回键退出 课伴 UniPulse');
+    }
+    return;
+  }
   if (lightbox.src) {
     closeLightbox();
     return;
@@ -1251,22 +1318,30 @@ function onAndroidBackButton(e) {
 onMounted(async () => {
   await waitForDeviceReady();
   await initLocalStorage();
-  await loadLocalState();
-  await fetchPosts();
-  setupSocket();
+
+  if (currentUser.value?.id) {
+    setActiveStorageUser(currentUser.value.id);
+    await loadLocalState();
+    await fetchPosts();
+    setupSocket();
+    for (const d of deadlines.value) {
+      await syncDeadlineAlarm(d);
+    }
+    for (const ex of exams.value) {
+      await syncExamAlarm(ex);
+    }
+    await checkUpcomingReminders();
+  }
+
   unsubUrlResolved = onServerUrlResolved(() => {
     wsClient?.reconnect();
   });
 
-  // 为所有本地待办 DDL 与考试挂载原生系统闹钟提醒，并开启 60s 前台巡检
-  for (const d of deadlines.value) {
-    await syncDeadlineAlarm(d);
-  }
-  for (const ex of exams.value) {
-    await syncExamAlarm(ex);
-  }
-  await checkUpcomingReminders();
-  reminderTimer = setInterval(checkUpcomingReminders, 60000);
+  reminderTimer = setInterval(() => {
+    if (currentUser.value) {
+      checkUpcomingReminders();
+    }
+  }, 60000);
 
   document.addEventListener('backbutton', onAndroidBackButton, false);
   window.addEventListener('online', handleFlushSync);

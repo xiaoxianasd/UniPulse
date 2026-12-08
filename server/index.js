@@ -6,7 +6,7 @@ const { spawn } = require('child_process');
 const express = require('express');
 const cors = require('cors');
 const { WebSocketServer } = require('ws');
-const { initDatabase, queryAll, queryOne, runSql } = require('./db');
+const { initDatabase, queryAll, queryOne, runSql, hashPassword } = require('./db');
 
 const PORT = process.env.PORT || 3001;
 const app = express();
@@ -89,9 +89,89 @@ app.get('/api/health', (req, res) => {
   });
 });
 
-// 轻量用户登录/切换与同步已选课程
+function sanitizeUser(u) {
+  if (!u) return null;
+  const { password_hash, ...rest } = u;
+  return {
+    ...rest,
+    courses: JSON.parse(u.courses_json || '[]')
+  };
+}
+
+// 真实注册（学号/账号 + 密码）
+app.post('/api/auth/register', (req, res) => {
+  const { account, password, name, bio, avatarColor, courses } = req.body || {};
+  const cleanAccount = String(account || '').trim();
+  const cleanName = String(name || '').trim();
+  const cleanPwd = String(password || '');
+  if (cleanAccount.length < 3) {
+    return res.status(400).json({ error: '学号或登录账号至少 3 个字符' });
+  }
+  if (!cleanName) {
+    return res.status(400).json({ error: '请填写姓名或昵称' });
+  }
+  if (cleanPwd.length < 6) {
+    return res.status(400).json({ error: '密码长度至少需要 6 位' });
+  }
+  const dup = queryOne('SELECT id FROM users WHERE student_no = ?', [cleanAccount]);
+  if (dup) {
+    return res.status(409).json({ error: '该学号/账号已注册，请直接登录' });
+  }
+
+  const userId = `u_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const color = avatarColor || '#25C7C1';
+  const avatarText = cleanName.slice(-1);
+  const coursesJson = JSON.stringify(Array.isArray(courses) ? courses : []);
+  runSql(
+    `INSERT INTO users (id, name, student_no, password_hash, avatar_color, avatar_text, bio, courses_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [userId, cleanName, cleanAccount, hashPassword(cleanPwd), color, avatarText, String(bio || '').trim() || 'UniPulse 校园用户', coursesJson, Date.now()]
+  );
+
+  const created = queryOne('SELECT * FROM users WHERE id = ?', [userId]);
+  res.json({ user: sanitizeUser(created) });
+});
+
+// 账号密码登录
+app.post('/api/auth/signin', (req, res) => {
+  const { account, password } = req.body || {};
+  const cleanAccount = String(account || '').trim();
+  const cleanPwd = String(password || '');
+  if (!cleanAccount || !cleanPwd) {
+    return res.status(400).json({ error: '请输入账号和密码' });
+  }
+  const user = queryOne('SELECT * FROM users WHERE student_no = ? OR name = ? LIMIT 1', [cleanAccount, cleanAccount]);
+  if (!user) {
+    return res.status(401).json({ error: '账号不存在，请先注册' });
+  }
+  if (user.password_hash !== hashPassword(cleanPwd)) {
+    return res.status(401).json({ error: '密码错误，请重新输入' });
+  }
+  res.json({ user: sanitizeUser(user) });
+});
+
+// 修改密码
+app.post('/api/auth/change-password', (req, res) => {
+  const { userId, oldPassword, newPassword } = req.body || {};
+  const cleanOld = String(oldPassword || '');
+  const cleanNew = String(newPassword || '');
+  if (!userId || !cleanOld || cleanNew.length < 6) {
+    return res.status(400).json({ error: '请输入当前密码，且新密码至少 6 位' });
+  }
+  const user = queryOne('SELECT * FROM users WHERE id = ?', [String(userId)]);
+  if (!user) {
+    return res.status(404).json({ error: '用户不存在' });
+  }
+  if (user.password_hash !== hashPassword(cleanOld)) {
+    return res.status(400).json({ error: '当前密码不正确' });
+  }
+  runSql('UPDATE users SET password_hash = ? WHERE id = ?', [hashPassword(cleanNew), user.id]);
+  res.json({ ok: true });
+});
+
+// 用户资料与已选课程同步（支持离线注册后补同步）
 app.post('/api/auth/login', (req, res) => {
-  const { id, name, studentNo, avatarColor, avatarText, bio, courses } = req.body || {};
+  const { id, name, studentNo, passwordHash, avatarColor, avatarText, bio, courses } = req.body || {};
   if (!name || !String(name).trim()) {
     return res.status(400).json({ error: '昵称不能为空' });
   }
@@ -100,35 +180,27 @@ app.post('/api/auth/login', (req, res) => {
   const cleanName = String(name).trim();
   const textAvatar = (avatarText && String(avatarText).trim()) || cleanName.slice(-1);
   const color = avatarColor || (existing ? existing.avatar_color : '#25C7C1');
-  const coursesJson = JSON.stringify(Array.isArray(courses) ? courses : (existing ? JSON.parse(existing.courses_json || '[]') : ['MOBILE_DEV', 'OS_SYS', 'NET_COMP']));
+  const coursesJson = JSON.stringify(Array.isArray(courses) ? courses : (existing ? JSON.parse(existing.courses_json || '[]') : []));
 
   if (existing) {
     runSql(
       'UPDATE users SET name = ?, student_no = ?, avatar_color = ?, avatar_text = ?, bio = ?, courses_json = ? WHERE id = ?',
-      [cleanName, studentNo || existing.student_no, color, textAvatar, bio ?? existing.bio, coursesJson, userId]
+      [cleanName, studentNo ?? existing.student_no, color, textAvatar, bio ?? existing.bio, coursesJson, userId]
     );
   } else {
     runSql(
-      'INSERT INTO users (id, name, student_no, avatar_color, avatar_text, bio, courses_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      [userId, cleanName, studentNo || '', color, textAvatar, bio || 'UniPulse 校园用户', coursesJson, Date.now()]
+      'INSERT INTO users (id, name, student_no, password_hash, avatar_color, avatar_text, bio, courses_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [userId, cleanName, studentNo || '', passwordHash || hashPassword('123456'), color, textAvatar, bio || 'UniPulse 校园用户', coursesJson, Date.now()]
     );
   }
 
   const user = queryOne('SELECT * FROM users WHERE id = ?', [userId]);
-  res.json({
-    user: {
-      ...user,
-      courses: JSON.parse(user.courses_json || '[]')
-    }
-  });
+  res.json({ user: sanitizeUser(user) });
 });
 
-// 获取所有用户列表（用于快速切换账号演示）
+// 获取用户列表
 app.get('/api/users', (req, res) => {
-  const users = queryAll('SELECT * FROM users ORDER BY created_at ASC').map((u) => ({
-    ...u,
-    courses: JSON.parse(u.courses_json || '[]')
-  }));
+  const users = queryAll('SELECT * FROM users ORDER BY created_at ASC').map(sanitizeUser);
   res.json({ users });
 });
 

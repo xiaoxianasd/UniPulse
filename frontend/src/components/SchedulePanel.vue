@@ -37,16 +37,27 @@
           <div v-if="subTab === 'ddl'" style="display:grid;gap:10px">
             <div style="font-weight:700;font-size:13.5px">{{ editingDdlId ? '编辑作业 / 任务 DDL' : '新建作业 / 任务 DDL' }}</div>
             <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(135px, 1fr));gap:8px">
-              <select v-model="ddlForm.course_id" class="up-select">
-                <option v-for="c in courses" :key="c.id" :value="c.id">{{ c.name }}</option>
-              </select>
+              <div style="display:flex;gap:6px;align-items:center">
+                <select v-model="ddlForm.course_id" class="up-select" style="flex:1;min-width:0">
+                  <option v-for="c in courses" :key="c.id" :value="c.id">{{ c.name }}</option>
+                  <option value="GENERAL">通用个人事项</option>
+                </select>
+                <button type="button" class="up-btn up-btn-ghost" style="padding:7px 9px;font-size:11.5px;flex-shrink:0" @click="quickCourseOpen = !quickCourseOpen">
+                  + 课程
+                </button>
+              </div>
               <select v-model="ddlForm.priority" class="up-select">
                 <option value="urgent">紧急重要</option>
                 <option value="high">常规截止</option>
                 <option value="normal">提前规划</option>
               </select>
             </div>
-            <input v-model="ddlForm.title" type="text" class="up-input" placeholder="任务名称（如：完成移动实训第9次实验报告）" />
+            <div v-if="quickCourseOpen" style="display:flex;gap:6px;flex-wrap:wrap;padding:8px;border-radius:4px;background:rgba(24,27,32,0.04)">
+              <input v-model="quickCourseName" type="text" class="up-input" style="flex:1;min-width:130px" placeholder="新课程名称（如：概率论）" />
+              <input v-model="quickCourseTeacher" type="text" class="up-input" style="width:110px" placeholder="教师(选填)" />
+              <button type="button" class="up-btn up-btn-primary" style="padding:6px 11px;font-size:11.5px" @click="createQuickCourse('ddl')">添加并选中</button>
+            </div>
+            <input v-model="ddlForm.title" type="text" class="up-input" placeholder="任务名称（如：完成高数第三章习题）" />
             <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(140px, 1fr));gap:8px">
               <input v-model="ddlForm.dueStr" type="datetime-local" class="up-input" />
               <select v-model.number="ddlForm.remind_before_min" class="up-select">
@@ -67,15 +78,26 @@
           <div v-else style="display:grid;gap:10px">
             <div style="font-weight:700;font-size:13.5px">{{ editingExamId ? '编辑期末考试安排' : '新建期末考试倒计时' }}</div>
             <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(135px, 1fr));gap:8px">
-              <select v-model="examForm.course_id" class="up-select">
-                <option v-for="c in courses" :key="c.id" :value="c.id">{{ c.name }}</option>
-              </select>
+              <div style="display:flex;gap:6px;align-items:center">
+                <select v-model="examForm.course_id" class="up-select" style="flex:1;min-width:0">
+                  <option v-for="c in courses" :key="c.id" :value="c.id">{{ c.name }}</option>
+                  <option value="GENERAL">通用考试安排</option>
+                </select>
+                <button type="button" class="up-btn up-btn-ghost" style="padding:7px 9px;font-size:11.5px;flex-shrink:0" @click="quickCourseOpen = !quickCourseOpen">
+                  + 课程
+                </button>
+              </div>
               <select v-model="examForm.exam_type" class="up-select">
                 <option value="闭卷笔试">闭卷笔试</option>
                 <option value="开卷笔试">开卷笔试</option>
                 <option value="上机考核">上机考核</option>
-                <option value="现场演示答辩">现场演示答辩</option>
+                <option value="课程答辩 / 汇报">课程答辩 / 汇报</option>
               </select>
+            </div>
+            <div v-if="quickCourseOpen" style="display:flex;gap:6px;flex-wrap:wrap;padding:8px;border-radius:4px;background:rgba(24,27,32,0.04)">
+              <input v-model="quickCourseName" type="text" class="up-input" style="flex:1;min-width:130px" placeholder="新课程名称（如：数据库系统）" />
+              <input v-model="quickCourseTeacher" type="text" class="up-input" style="width:110px" placeholder="教师(选填)" />
+              <button type="button" class="up-btn up-btn-primary" style="padding:6px 11px;font-size:11.5px" @click="createQuickCourse('exam')">添加并选中</button>
             </div>
             <input v-model="examForm.title" type="text" class="up-input" placeholder="考试名称（如：操作系统原理期末考试）" />
             <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(135px, 1fr));gap:8px">
@@ -233,6 +255,7 @@ onUnmounted(() => {
 
 const emit = defineEmits([
   'close',
+  'add-course',
   'add-ddl',
   'toggle-ddl',
   'delete-ddl',
@@ -247,6 +270,9 @@ const ddlFilter = ref('all');
 const showAddForm = ref(false);
 const editingDdlId = ref('');
 const editingExamId = ref('');
+const quickCourseOpen = ref(false);
+const quickCourseName = ref('');
+const quickCourseTeacher = ref('');
 
 function toLocalInputStr(ts) {
   const d = new Date(ts);
@@ -259,7 +285,7 @@ function defaultLocalDatetime(offsetHours) {
 }
 
 const ddlForm = reactive({
-  course_id: props.courses[0]?.id || 'MOBILE_DEV',
+  course_id: props.courses[0]?.id || 'GENERAL',
   priority: 'high',
   title: '',
   dueStr: defaultLocalDatetime(24),
@@ -268,7 +294,7 @@ const ddlForm = reactive({
 });
 
 const examForm = reactive({
-  course_id: props.courses[0]?.id || 'OS_SYS',
+  course_id: props.courses[0]?.id || 'GENERAL',
   exam_type: '闭卷笔试',
   title: '',
   examStr: defaultLocalDatetime(120),
@@ -294,8 +320,28 @@ const filteredDdls = computed(() => {
 const sortedExams = computed(() => [...props.exams].sort((a, b) => a.exam_at - b.exam_at));
 
 function courseNameOf(id) {
+  if (!id || id === 'GENERAL') return '个人事项';
   const found = props.courses.find((c) => c.id === id || c.code === id);
   return found ? found.name : id;
+}
+
+function createQuickCourse(targetForm) {
+  const name = quickCourseName.value.trim();
+  if (!name) return;
+  const id = `COURSE_${Date.now().toString(36).toUpperCase()}`;
+  emit('add-course', {
+    id,
+    code: id,
+    name,
+    teacher: quickCourseTeacher.value.trim(),
+    color: '#1A5CFF',
+    location: ''
+  });
+  if (targetForm === 'exam') examForm.course_id = id;
+  else ddlForm.course_id = id;
+  quickCourseName.value = '';
+  quickCourseTeacher.value = '';
+  quickCourseOpen.value = false;
 }
 
 function urgencyColor(item) {

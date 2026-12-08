@@ -33,11 +33,10 @@
                 <span>{{ c.name }}</span>
               </button>
               <button
-                v-if="c.id.startsWith('COURSE_')"
                 type="button"
                 class="comment-op-btn"
                 style="padding:2px 4px;color:#ef4444"
-                title="移除自定义课程"
+                title="移除该课程"
                 @click.stop="handleDeleteCourse(c.id)"
               >
                 ×
@@ -55,8 +54,9 @@
 
         <!-- 添加课程行 -->
         <div v-if="showNewCourse" class="up-card" style="margin-bottom:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-          <input v-model="newCourse.name" type="text" class="up-input" style="flex:1;min-width:150px" placeholder="新课程名称（如：编译原理）" />
-          <input v-model="newCourse.teacher" type="text" class="up-input" style="width:120px" placeholder="授课教师" />
+          <input v-model="newCourse.name" type="text" class="up-input" style="flex:1;min-width:140px" placeholder="新课程名称（如：编译原理）" />
+          <input v-model="newCourse.teacher" type="text" class="up-input" style="width:110px" placeholder="授课教师(选填)" />
+          <input v-model="newCourse.location" type="text" class="up-input" style="width:110px" placeholder="教室(选填)" />
           <button type="button" class="up-btn up-btn-primary" @click="createCourse">创建分类</button>
         </div>
 
@@ -71,9 +71,6 @@
             </button>
             <button type="button" class="up-btn up-btn-ghost" :disabled="importing" @click="showTextNoteBox = !showTextNoteBox">
               ＋ 文字笔记
-            </button>
-            <button type="button" class="up-btn up-btn-ghost" :disabled="importing" @click="importDemoBoard">
-              示例板书实测 OCR
             </button>
           </div>
           <input v-model="searchKeyword" type="text" class="up-input" style="max-width:240px" placeholder="搜索已提取文字或标题..." />
@@ -214,7 +211,7 @@ const editingTitleId = ref('');
 const editingTitleVal = ref('');
 const saveTimers = new Map();
 
-const newCourse = reactive({ name: '', teacher: '' });
+const newCourse = reactive({ name: '', teacher: '', location: '' });
 const textNoteForm = reactive({ title: '', content: '' });
 
 watch(
@@ -226,10 +223,10 @@ watch(
 
 const targetCourse = computed(() =>
   activeCourseId.value === 'ALL'
-    ? (props.courses.find((c) => c.id === 'OS_SYS') || props.courses[0])
+    ? props.courses[0]
     : (props.courses.find((c) => c.id === activeCourseId.value) || props.courses[0])
 );
-const activeCourseName = computed(() => targetCourse.value?.name || '通用课程');
+const activeCourseName = computed(() => targetCourse.value?.name || '通用笔记');
 
 const filteredNotes = computed(() => {
   const kw = searchKeyword.value.trim().toLowerCase();
@@ -252,13 +249,14 @@ function createCourse() {
     id,
     code: id,
     name: newCourse.name.trim(),
-    teacher: newCourse.teacher.trim() || '任课教师',
+    teacher: newCourse.teacher.trim(),
     color: '#1A5CFF',
-    location: ''
+    location: newCourse.location.trim()
   });
   activeCourseId.value = id;
   newCourse.name = '';
   newCourse.teacher = '';
+  newCourse.location = '';
   showNewCourse.value = false;
 }
 
@@ -273,7 +271,7 @@ function createTextNote() {
   if (!textNoteForm.title.trim()) return;
   const note = {
     id: `note_${Date.now()}`,
-    course_id: targetCourse.value?.id || 'OS_SYS',
+    course_id: targetCourse.value?.id || 'GENERAL',
     title: textNoteForm.title.trim(),
     image_path: '',
     image_data: '',
@@ -317,18 +315,13 @@ async function importPhoto(source) {
   }
 }
 
-async function importDemoBoard() {
-  const demoSrc = activeCourseId.value === 'NET_COMP' ? 'covers/cover-net-notes.png' : 'covers/cover-os-board.png';
-  await saveProcessedImage(demoSrc, `${activeCourseName.value}板书实拍示例`);
-}
-
 async function saveProcessedImage(rawInput, defaultTitle) {
   importing.value = true;
   try {
     const processed = await processImageWithWatermark(rawInput, 'course', activeCourseName.value);
     const note = {
       id: `note_${Date.now()}`,
-      course_id: targetCourse.value?.id || 'OS_SYS',
+      course_id: targetCourse.value?.id || 'GENERAL',
       title: `${defaultTitle} (${new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })})`,
       image_path: processed.filePath || rawInput,
       image_data: processed.dataUrl || rawInput,
