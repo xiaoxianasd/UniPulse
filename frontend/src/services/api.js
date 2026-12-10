@@ -2,6 +2,8 @@ import { enqueueSync, listSyncQueue, removeSyncItem } from './storage.js';
 
 const SERVER_URL_KEY = 'unipulse_server_url';
 let runtimeResolvedUrl = '';
+let resolvePromise = null;
+let offlineUntil = 0;
 const resolvedListeners = new Set();
 
 export function onServerUrlResolved(cb) {
@@ -14,8 +16,7 @@ export function getDefaultServerUrl() {
   const saved = localStorage.getItem(SERVER_URL_KEY);
   if (saved) return saved.replace(/\/$/, '');
   if (window.cordova) {
-    // Android 模拟器优先 10.0.2.2，若系统代理阻断则自动探测 adb reverse 的 127.0.0.1:3001
-    return 'http://10.0.2.2:3001';
+    return 'http://127.0.0.1:3001';
   }
   if (window.location.port === '5173') {
     return 'http://localhost:3001';
@@ -27,9 +28,44 @@ export function setServerUrl(url) {
   const clean = String(url || '').trim().replace(/\/$/, '');
   if (clean) {
     runtimeResolvedUrl = clean;
+    offlineUntil = 0;
     localStorage.setItem(SERVER_URL_KEY, clean);
   }
   return clean;
+}
+
+async function resolveCordovaServerUrl() {
+  if (!window.cordova) return getDefaultServerUrl();
+  if (runtimeResolvedUrl) return runtimeResolvedUrl;
+  const saved = localStorage.getItem(SERVER_URL_KEY);
+  if (saved) return saved.replace(/\/$/, '');
+  if (Date.now() < offlineUntil) return 'http://127.0.0.1:3001';
+  if (resolvePromise) return resolvePromise;
+
+  resolvePromise = (async () => {
+    const candidates = ['http://127.0.0.1:3001', 'http://10.0.2.2:3001'];
+    try {
+      const winner = await Promise.any(
+        candidates.map(async (base) => {
+          await fetchWithTimeout(`${base}/api/health`, { method: 'GET' }, 1200);
+          return base;
+        })
+      );
+      runtimeResolvedUrl = winner;
+      offlineUntil = 0;
+      resolvedListeners.forEach((fn) => {
+        try { fn(winner); } catch {}
+      });
+      return winner;
+    } catch {
+      offlineUntil = Date.now() + 8000;
+      return 'http://127.0.0.1:3001';
+    } finally {
+      resolvePromise = null;
+    }
+  })();
+
+  return resolvePromise;
 }
 
 async function fetchWithTimeout(url, options, timeoutMs) {
@@ -61,29 +97,12 @@ async function fetchWithTimeout(url, options, timeoutMs) {
 }
 
 export async function apiRequest(endpoint, options = {}) {
-  const baseUrl = getDefaultServerUrl();
+  const baseUrl = (!endpoint.startsWith('http') && window.cordova && !localStorage.getItem(SERVER_URL_KEY))
+    ? await resolveCordovaServerUrl()
+    : getDefaultServerUrl();
   const url = endpoint.startsWith('http') ? endpoint : `${baseUrl}${endpoint}`;
-  const timeoutMs = options.timeout || 5000;
-
-  try {
-    return await fetchWithTimeout(url, options, timeoutMs);
-  } catch (err) {
-    // 若在 Cordova 模拟器默认 10.0.2.2 受阻，自动探测 127.0.0.1:3001 (adb reverse 直通)
-    if (window.cordova && !endpoint.startsWith('http') && baseUrl === 'http://10.0.2.2:3001' && !localStorage.getItem(SERVER_URL_KEY)) {
-      try {
-        const altUrl = `http://127.0.0.1:3001${endpoint}`;
-        const data = await fetchWithTimeout(altUrl, options, timeoutMs);
-        runtimeResolvedUrl = 'http://127.0.0.1:3001';
-        resolvedListeners.forEach((fn) => {
-          try { fn(runtimeResolvedUrl); } catch {}
-        });
-        return data;
-      } catch {
-        throw err;
-      }
-    }
-    throw err;
-  }
+  const timeoutMs = options.timeout || 2500;
+  return await fetchWithTimeout(url, options, timeoutMs);
 }
 
 export async function pingServer(customUrl = '') {
@@ -147,9 +166,12 @@ export function connectRealtimeSocket(onEvent, onStatusChange) {
   let closedByUser = false;
   let reconnectTimer = null;
 
-  function open() {
+  async function open() {
     if (closedByUser) return;
-    const base = getDefaultServerUrl();
+    const base = (window.cordova && !localStorage.getItem(SERVER_URL_KEY))
+      ? await resolveCordovaServerUrl()
+      : getDefaultServerUrl();
+    if (closedByUser) return;
     const wsUrl = base.replace(/^http/i, 'ws') + '/ws';
     try {
       ws = new WebSocket(wsUrl);

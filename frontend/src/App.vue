@@ -556,6 +556,10 @@ async function loadLocalState() {
 
 async function fetchPosts() {
   if (!currentUser.value) return;
+  if (posts.value.length === 0) {
+    const cached = await getCachedPosts();
+    posts.value = cached && cached.length > 0 ? cached : buildOfflineFallbackPosts(currentUser.value.id);
+  }
   try {
     const res = await apiRequest(`/api/posts?userId=${encodeURIComponent(currentUser.value.id)}&filter=all`);
     posts.value = res.posts || [];
@@ -566,27 +570,30 @@ async function fetchPosts() {
     followingIds.value = fSet;
     await cachePosts(posts.value);
   } catch {
-    const cached = await getCachedPosts();
-    posts.value = cached && cached.length > 0 ? cached : buildOfflineFallbackPosts(currentUser.value.id);
+    if (posts.value.length === 0) {
+      const cached = await getCachedPosts();
+      posts.value = cached && cached.length > 0 ? cached : buildOfflineFallbackPosts(currentUser.value.id);
+    }
   }
 }
 
-// 打开帖子详情并记录来源矩形用于 FLIP 平滑放大动画
+// 打开帖子详情并记录来源矩形用于 FLIP 平滑放大动画（缓存优先秒开 + 静默刷新）
 async function openPostDetail(post, ev) {
   const cardEl = ev?.currentTarget;
   selectedOriginRect.value = cardEl ? cardEl.getBoundingClientRect() : null;
   selectedPost.value = post;
-  selectedComments.value = [];
   const cacheKey = `comments_${post.id}`;
+  const cached = await getGroupCache(cacheKey, null);
+  selectedComments.value = Array.isArray(cached) ? cached : [];
+
   try {
     const res = await apiRequest(`/api/posts/${encodeURIComponent(post.id)}/comments`);
+    if (selectedPost.value?.id !== post.id) return;
     selectedComments.value = res.comments || [];
     await setGroupCache(cacheKey, selectedComments.value);
   } catch {
-    const cached = await getGroupCache(cacheKey, null);
-    if (Array.isArray(cached)) {
-      selectedComments.value = cached;
-    } else {
+    if (selectedPost.value?.id !== post.id) return;
+    if (selectedComments.value.length === 0) {
       selectedComments.value = [
         {
           id: 'off_c1', post_id: post.id, parent_id: '', reply_to_user: '',
@@ -1070,6 +1077,14 @@ async function handleCollectOutlineNote(note) {
   showToast('已收藏到「课件整理」对应课程下！');
 }
 
+async function scheduleUserAlarms() {
+  await Promise.all([
+    ...deadlines.value.map((d) => syncDeadlineAlarm(d)),
+    ...exams.value.map((ex) => syncExamAlarm(ex)),
+    checkUpcomingReminders()
+  ]);
+}
+
 // ==================== 登录、注册、注销与个人中心 ====================
 async function handleAuthenticated(user) {
   currentUser.value = { ...user };
@@ -1080,20 +1095,13 @@ async function handleAuthenticated(user) {
   selectedPost.value = null;
   searchQuery.value = '';
   await loadLocalState();
-  await fetchPosts();
+  showToast(`欢迎回来，${user.name}`);
   if (!wsClient) {
     setupSocket();
   } else {
     wsClient.reconnect();
   }
-  for (const d of deadlines.value) {
-    await syncDeadlineAlarm(d);
-  }
-  for (const ex of exams.value) {
-    await syncExamAlarm(ex);
-  }
-  await checkUpcomingReminders();
-  showToast(`欢迎回来，${user.name}`);
+  Promise.all([fetchPosts(), scheduleUserAlarms()]).catch(() => {});
 }
 
 async function handleLogout() {
@@ -1322,15 +1330,8 @@ onMounted(async () => {
   if (currentUser.value?.id) {
     setActiveStorageUser(currentUser.value.id);
     await loadLocalState();
-    await fetchPosts();
     setupSocket();
-    for (const d of deadlines.value) {
-      await syncDeadlineAlarm(d);
-    }
-    for (const ex of exams.value) {
-      await syncExamAlarm(ex);
-    }
-    await checkUpcomingReminders();
+    Promise.all([fetchPosts(), scheduleUserAlarms()]).catch(() => {});
   }
 
   unsubUrlResolved = onServerUrlResolved(() => {

@@ -601,29 +601,51 @@ function switchSubTab(tab) {
 }
 
 async function loadAll() {
+  if (groups.value.length === 0) {
+    const cached = await getGroupCache('groups', []);
+    groups.value = cached && cached.length > 0 ? cached : fallbackGroups();
+    if (groups.value.length > 0 && !groups.value.some((g) => g.code === activeCode.value)) {
+      activeCode.value = groups.value[0].code;
+    }
+  }
+  // 先读本地缓存秒开当前小组聊天/DDL，再后台静默拉取云端最新数据
+  const detailPromise = loadGroupDetails(activeCode.value);
   try {
     const gRes = await apiRequest(`/api/groups?userId=${encodeURIComponent(props.currentUser.id)}`);
     groups.value = gRes.groups || [];
     await setGroupCache('groups', groups.value);
     if (groups.value.length > 0 && !groups.value.some((g) => g.code === activeCode.value)) {
       activeCode.value = groups.value[0].code;
+      await loadGroupDetails(activeCode.value);
     }
   } catch {
-    const cached = await getGroupCache('groups', []);
-    groups.value = cached && cached.length > 0 ? cached : fallbackGroups();
+    // 保留本地缓存或降级数据
   }
   localStorage.setItem('unipulse_active_group', activeCode.value);
-  await loadGroupDetails(activeCode.value);
+  await detailPromise;
 }
 
 async function loadGroupDetails(code) {
   if (!code) return;
+  const [cachedDdls, cachedOutlines, cachedMsgs] = await Promise.all([
+    getGroupCache(`ddls_${code}`, []),
+    getGroupCache(`outlines_${code}`, []),
+    getGroupCache(`msgs_${code}`, [])
+  ]);
+  sharedDdls.value = cachedDdls && cachedDdls.length > 0 ? cachedDdls : fallbackDdls(code);
+  outlines.value = cachedOutlines && cachedOutlines.length > 0 ? cachedOutlines : fallbackOutlines(code);
+  messages.value = cachedMsgs && cachedMsgs.length > 0 ? cachedMsgs : fallbackMessages(code);
+  if (subTab.value === 'chat') {
+    await scrollChatToBottom();
+  }
+
   try {
     const [dRes, oRes, mRes] = await Promise.all([
       apiRequest(`/api/groups/${encodeURIComponent(code)}/ddls?userId=${encodeURIComponent(props.currentUser.id)}`),
       apiRequest(`/api/groups/${encodeURIComponent(code)}/outlines`),
       apiRequest(`/api/groups/${encodeURIComponent(code)}/messages`)
     ]);
+    if (activeCode.value !== code) return;
     sharedDdls.value = dRes.ddls || [];
     outlines.value = oRes.outlines || [];
     messages.value = mRes.messages || [];
@@ -632,18 +654,11 @@ async function loadGroupDetails(code) {
       setGroupCache(`outlines_${code}`, outlines.value),
       setGroupCache(`msgs_${code}`, messages.value)
     ]);
+    if (subTab.value === 'chat') {
+      await scrollChatToBottom();
+    }
   } catch {
-    const [cachedDdls, cachedOutlines, cachedMsgs] = await Promise.all([
-      getGroupCache(`ddls_${code}`, []),
-      getGroupCache(`outlines_${code}`, []),
-      getGroupCache(`msgs_${code}`, [])
-    ]);
-    sharedDdls.value = cachedDdls && cachedDdls.length > 0 ? cachedDdls : fallbackDdls(code);
-    outlines.value = cachedOutlines && cachedOutlines.length > 0 ? cachedOutlines : fallbackOutlines(code);
-    messages.value = cachedMsgs && cachedMsgs.length > 0 ? cachedMsgs : fallbackMessages(code);
-  }
-  if (subTab.value === 'chat') {
-    await scrollChatToBottom();
+    // 离线保持缓存展示
   }
 }
 
