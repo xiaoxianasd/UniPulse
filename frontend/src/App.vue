@@ -1,7 +1,10 @@
 <template>
   <div class="unipulse-root">
-    <!-- 1. 超大三层视差制图背景 -->
-    <SpatialCanvasBg ref="bgRef" />
+    <!-- 1. 超大三层视差制图背景（打开全屏二级面板/详情时自动暂停省电降噪） -->
+    <SpatialCanvasBg
+      ref="bgRef"
+      :paused="Boolean(currentUser && (activeView !== 'channel' || selectedPost || composeOpen))"
+    />
 
     <!-- 未登录态：真实账号密码登录与注册界面 -->
     <AuthView v-if="!currentUser" @authenticated="handleAuthenticated" @toast="showToast" />
@@ -322,6 +325,7 @@ import {
   listDeadlines,
   listExams,
   listSyncQueue,
+  readFastSnapshot,
   restoreBackupData,
   saveCourse,
   saveCourseNote,
@@ -329,7 +333,8 @@ import {
   saveExam,
   setActiveStorageUser,
   setGroupCache,
-  upsertLocalAccount
+  upsertLocalAccount,
+  writeFastSnapshot
 } from './services/storage.js';
 import { formatRelativeTime } from './utils/time.js';
 
@@ -400,6 +405,7 @@ function buildOfflineFallbackPosts(userId) {
 }
 
 const currentUser = ref(loadInitialUser());
+const initialSnap = currentUser.value?.id ? readFastSnapshot(currentUser.value.id) : null;
 const activeView = ref('channel');
 const feedFilter = ref('all');
 const viewMode = ref(localStorage.getItem('unipulse_view_mode') || 'card');
@@ -432,11 +438,15 @@ const coursewareCourseId = ref('');
 const searchQuery = ref('');
 const lightbox = reactive({ src: '', title: '' });
 
-const courses = ref([]);
-const deadlines = ref([]);
-const exams = ref([]);
+const courses = ref(initialSnap?.courses || []);
+const deadlines = ref(initialSnap?.deadlines || []);
+const exams = ref(initialSnap?.exams || []);
 const notes = ref([]);
-const posts = ref([]);
+const posts = ref(
+  initialSnap?.posts?.length
+    ? initialSnap.posts
+    : (currentUser.value?.id ? buildOfflineFallbackPosts(currentUser.value.id) : [])
+);
 const followingIds = ref(new Set());
 
 const selectedPost = ref(null);
@@ -547,11 +557,21 @@ function jumpToCourseware(courseId) {
 }
 
 async function loadLocalState() {
-  courses.value = await listCourses();
-  deadlines.value = await listDeadlines();
-  exams.value = await listExams();
-  notes.value = await listCourseNotes();
-  syncQueueCount.value = (await listSyncQueue()).length;
+  const [c, d, e, n, q] = await Promise.all([
+    listCourses(),
+    listDeadlines(),
+    listExams(),
+    listCourseNotes(),
+    listSyncQueue()
+  ]);
+  courses.value = c;
+  deadlines.value = d;
+  exams.value = e;
+  notes.value = n;
+  syncQueueCount.value = q.length;
+  if (currentUser.value?.id) {
+    writeFastSnapshot(currentUser.value.id, { courses: c, deadlines: d, exams: e });
+  }
 }
 
 async function fetchPosts() {
@@ -622,16 +642,17 @@ async function handleToggleLike(post) {
     selectedPost.value.liked_by_me = post.liked_by_me;
     selectedPost.value.like_count = post.like_count;
   }
-  await cachePosts(posts.value);
-  const res = await apiWithOfflineQueue('like_post', `/api/posts/${encodeURIComponent(post.id)}/like`, 'POST', {
+  cachePosts(posts.value);
+  apiWithOfflineQueue('like_post', `/api/posts/${encodeURIComponent(post.id)}/like`, 'POST', {
     userId: currentUser.value.id
+  }).then((res) => {
+    if (res.synced && res.data) {
+      post.liked_by_me = res.data.liked;
+      post.like_count = res.data.likeCount;
+    } else {
+      refreshQueueCount();
+    }
   });
-  if (res.synced && res.data) {
-    post.liked_by_me = res.data.liked;
-    post.like_count = res.data.likeCount;
-  } else {
-    syncQueueCount.value = (await listSyncQueue()).length;
-  }
 }
 
 async function handleToggleFollow(authorId) {
@@ -644,17 +665,17 @@ async function handleToggleFollow(authorId) {
   if (selectedPost.value && selectedPost.value.author_id === authorId) {
     selectedPost.value.author_followed = nowFollowed;
   }
-  await cachePosts(posts.value);
-  await apiWithOfflineQueue('toggle_follow', '/api/follows/toggle', 'POST', {
+  showToast(nowFollowed ? '已关注该同学，可在左下角「已关注」筛选' : '已取消关注');
+  cachePosts(posts.value);
+  apiWithOfflineQueue('toggle_follow', '/api/follows/toggle', 'POST', {
     followerId: currentUser.value.id,
     followeeId: authorId
-  });
-  showToast(nowFollowed ? '已关注该同学，可在左下角「已关注」筛选' : '已取消关注');
+  }).then(() => refreshQueueCount());
 }
 
 async function handleSubmitComment(payload) {
   if (!selectedPost.value) return;
-  commentSubmitting.value = true;
+  const targetPost = selectedPost.value;
   const body = {
     parentId: payload.parentId || '',
     replyToUser: payload.replyToUser || '',
@@ -664,58 +685,58 @@ async function handleSubmitComment(payload) {
     authorColor: currentUser.value.avatar_color,
     content: payload.content
   };
-  try {
-    const res = await apiWithOfflineQueue(
-      'add_comment',
-      `/api/posts/${encodeURIComponent(selectedPost.value.id)}/comments`,
-      'POST',
-      body
-    );
-    const created = res.data?.comment || {
-      id: `c_local_${Date.now()}`,
-      post_id: selectedPost.value.id,
-      parent_id: body.parentId,
-      reply_to_user: body.replyToUser,
-      author_id: body.authorId,
-      author_name: body.authorName,
-      author_avatar: body.authorAvatar,
-      author_color: body.authorColor,
-      content: body.content,
-      likes: 0,
-      created_at: Date.now()
-    };
-    if (!selectedComments.value.some((c) => c.id === created.id)) {
-      selectedComments.value.push(created);
+  const tempId = `c_local_${Date.now()}`;
+  const optimistic = {
+    id: tempId,
+    post_id: targetPost.id,
+    parent_id: body.parentId,
+    reply_to_user: body.replyToUser,
+    author_id: body.authorId,
+    author_name: body.authorName,
+    author_avatar: body.authorAvatar,
+    author_color: body.authorColor,
+    content: body.content,
+    likes: 0,
+    created_at: Date.now()
+  };
+  selectedComments.value.push(optimistic);
+  targetPost.comment_count = (targetPost.comment_count || 0) + 1;
+  setGroupCache(`comments_${targetPost.id}`, selectedComments.value);
+
+  apiWithOfflineQueue(
+    'add_comment',
+    `/api/posts/${encodeURIComponent(targetPost.id)}/comments`,
+    'POST',
+    body
+  ).then((res) => {
+    if (res.synced && res.data?.comment) {
+      const idx = selectedComments.value.findIndex((c) => c.id === tempId);
+      if (idx >= 0) selectedComments.value[idx] = res.data.comment;
+      setGroupCache(`comments_${targetPost.id}`, selectedComments.value);
     }
-    selectedPost.value.comment_count = (selectedPost.value.comment_count || 0) + 1;
-    await setGroupCache(`comments_${selectedPost.value.id}`, selectedComments.value);
-    syncQueueCount.value = (await listSyncQueue()).length;
-  } finally {
-    commentSubmitting.value = false;
-  }
+    refreshQueueCount();
+  });
 }
 
 async function handleLikeComment(comment) {
   comment.likes = (comment.likes || 0) + 1;
-  try {
-    await apiRequest(`/api/comments/${encodeURIComponent(comment.id)}/like`, { method: 'POST' });
-  } catch {
-    // 离线保持乐观更新
-  }
+  apiRequest(`/api/comments/${encodeURIComponent(comment.id)}/like`, { method: 'POST' }).catch(() => {});
 }
 
 async function handleDeleteComment(comment) {
   if (!selectedPost.value || !comment) return;
   const ok = await nativeConfirm('删除评论', '确认删除这条评论吗？');
   if (!ok) return;
+  const postId = selectedPost.value.id;
   selectedComments.value = selectedComments.value.filter(
     (c) => c.id !== comment.id && c.parent_id !== comment.id
   );
   selectedPost.value.comment_count = selectedComments.value.length;
-  await setGroupCache(`comments_${selectedPost.value.id}`, selectedComments.value);
-  await apiWithOfflineQueue('delete_comment', `/api/comments/${encodeURIComponent(comment.id)}`, 'DELETE', {});
-  await refreshQueueCount();
+  setGroupCache(`comments_${postId}`, selectedComments.value);
   showToast('已删除评论');
+  apiWithOfflineQueue('delete_comment', `/api/comments/${encodeURIComponent(comment.id)}`, 'DELETE', {}).then(() => {
+    refreshQueueCount();
+  });
 }
 
 async function handleDeletePost(postId) {
@@ -723,10 +744,11 @@ async function handleDeletePost(postId) {
   if (!ok) return;
   posts.value = posts.value.filter((p) => p.id !== postId);
   closePostDetail();
-  await cachePosts(posts.value);
-  await apiWithOfflineQueue('delete_post', `/api/posts/${encodeURIComponent(postId)}`, 'DELETE', {});
-  await refreshQueueCount();
   showToast('已删除动态');
+  cachePosts(posts.value);
+  apiWithOfflineQueue('delete_post', `/api/posts/${encodeURIComponent(postId)}`, 'DELETE', {}).then(() => {
+    refreshQueueCount();
+  });
 }
 
 async function handlePublishPost(formPayload) {
@@ -746,8 +768,10 @@ async function handlePublishPost(formPayload) {
         selectedPost.value = posts.value[idx];
       }
     }
-    await cachePosts(posts.value);
-    const res = await apiWithOfflineQueue(
+    closeComposeModal();
+    showToast('动态修改已保存！');
+    cachePosts(posts.value);
+    apiWithOfflineQueue(
       'edit_post',
       `/api/posts/${encodeURIComponent(formPayload.id)}`,
       'PUT',
@@ -759,24 +783,21 @@ async function handlePublishPost(formPayload) {
         content: formPayload.content,
         imageData: formPayload.imageData
       }
-    );
-    closeComposeModal();
-    await refreshQueueCount();
-    showToast(res.synced ? '动态修改已同步！' : '修改已离线保存，联网后同步');
+    ).then(() => refreshQueueCount());
     return;
   }
 
+  const postId = `post_${Date.now()}`;
   const newPost = {
-    id: `post_${Date.now()}`,
+    id: postId,
     authorId: currentUser.value.id,
     authorName: currentUser.value.name,
     authorAvatar: currentUser.value.avatar_text,
     authorColor: currentUser.value.avatar_color,
     ...formPayload
   };
-  const res = await apiWithOfflineQueue('create_post', '/api/posts', 'POST', newPost);
-  const created = res.data?.post || {
-    id: newPost.id,
+  const optimistic = {
+    id: postId,
     author_id: newPost.authorId,
     author_name: newPost.authorName,
     author_avatar: newPost.authorAvatar,
@@ -793,13 +814,19 @@ async function handlePublishPost(formPayload) {
     liked_by_me: false,
     author_followed: false
   };
-  if (!posts.value.some((p) => p.id === created.id)) {
-    posts.value.unshift(created);
-  }
-  await cachePosts(posts.value);
+  posts.value.unshift(optimistic);
   closeComposeModal();
-  await refreshQueueCount();
-  showToast(res.synced ? '已发布到共享频道！' : '已离线保存，联网后自动发布');
+  showToast('已发布到共享频道！');
+  cachePosts(posts.value);
+
+  apiWithOfflineQueue('create_post', '/api/posts', 'POST', newPost).then((res) => {
+    if (res.synced && res.data?.post) {
+      const idx = posts.value.findIndex((p) => p.id === postId);
+      if (idx >= 0) posts.value[idx] = res.data.post;
+      cachePosts(posts.value);
+    }
+    refreshQueueCount();
+  });
 }
 
 // ==================== 原生定时提醒 & 日程 DDL 与考试 ====================
@@ -887,11 +914,13 @@ async function checkUpcomingReminders() {
 }
 
 async function handleAddDdl(ddl) {
-  const exists = deadlines.value.some((d) => d.id === ddl.id);
-  await saveDeadline(ddl);
-  deadlines.value = await listDeadlines();
-  await syncDeadlineAlarm(ddl);
+  const idx = deadlines.value.findIndex((d) => d.id === ddl.id);
+  const exists = idx >= 0;
+  if (exists) deadlines.value[idx] = ddl;
+  else deadlines.value.unshift(ddl);
+  writeFastSnapshot(currentUser.value?.id, { deadlines: deadlines.value });
   showToast(exists ? '已更新 DDL 日程与提醒' : '已添加 DDL 倒计时');
+  saveDeadline(ddl).then(() => syncDeadlineAlarm(ddl));
 }
 
 async function handleToggleDdl(ddl) {
@@ -901,45 +930,47 @@ async function handleToggleDdl(ddl) {
     completed: nextCompleted,
     completed_at: nextCompleted ? Date.now() : 0
   };
-  await saveDeadline(updated);
-  deadlines.value = await listDeadlines();
-  await syncDeadlineAlarm(updated);
+  const idx = deadlines.value.findIndex((d) => d.id === ddl.id);
+  if (idx >= 0) deadlines.value[idx] = updated;
+  writeFastSnapshot(currentUser.value?.id, { deadlines: deadlines.value });
+  showToast(nextCompleted ? '任务已完成' : '已恢复为进行中');
 
+  saveDeadline(updated).then(() => syncDeadlineAlarm(updated));
   if (ddl.shared_id) {
-    await apiWithOfflineQueue('toggle_shared_ddl', `/api/shared-ddls/${encodeURIComponent(ddl.shared_id)}/toggle`, 'POST', {
+    apiWithOfflineQueue('toggle_shared_ddl', `/api/shared-ddls/${encodeURIComponent(ddl.shared_id)}/toggle`, 'POST', {
       userId: currentUser.value.id,
       userName: currentUser.value.name,
       completed: Boolean(nextCompleted)
-    });
-    await refreshQueueCount();
+    }).then(() => refreshQueueCount());
   }
-  showToast(nextCompleted ? '任务已完成' : '已恢复为进行中');
 }
 
 async function handleDeleteDdl(id) {
   const ok = await nativeConfirm('删除任务', '确定删除该 DDL 倒计时吗？');
   if (!ok) return;
-  await deleteDeadline(id);
-  await cancelNativeNotification(`ddl_${id}`);
-  deadlines.value = await listDeadlines();
+  deadlines.value = deadlines.value.filter((d) => d.id !== id);
+  writeFastSnapshot(currentUser.value?.id, { deadlines: deadlines.value });
   showToast('已删除 DDL');
+  deleteDeadline(id).then(() => cancelNativeNotification(`ddl_${id}`));
 }
 
 async function handleAddExam(exam) {
-  const exists = exams.value.some((e) => e.id === exam.id);
-  await saveExam(exam);
-  exams.value = await listExams();
-  await syncExamAlarm(exam);
+  const idx = exams.value.findIndex((e) => e.id === exam.id);
+  const exists = idx >= 0;
+  if (exists) exams.value[idx] = exam;
+  else exams.value.push(exam);
+  writeFastSnapshot(currentUser.value?.id, { exams: exams.value });
   showToast(exists ? '已更新考试安排' : '已添加考试倒计时');
+  saveExam(exam).then(() => syncExamAlarm(exam));
 }
 
 async function handleDeleteExam(id) {
   const ok = await nativeConfirm('删除考试', '确定删除该场考试安排吗？');
   if (!ok) return;
-  await deleteExam(id);
-  await cancelNativeNotification(`exam_${id}`);
-  exams.value = await listExams();
+  exams.value = exams.value.filter((e) => e.id !== id);
+  writeFastSnapshot(currentUser.value?.id, { exams: exams.value });
   showToast('已删除考试');
+  deleteExam(id).then(() => cancelNativeNotification(`exam_${id}`));
 }
 
 async function handleShareDdlCheckin(ddl) {
@@ -975,46 +1006,50 @@ async function syncUserProfileToCloud(userObj, queueAction = 'update_courses') {
 async function handleSaveCourse(course) {
   const cleanName = String(course?.name || '').trim();
   if (!cleanName) return;
-  const existed = courses.value.some((c) => c.id === course.id);
+  const idx = courses.value.findIndex((c) => c.id === course.id);
+  const existed = idx >= 0;
+  const newId = course.id || `COURSE_${Date.now().toString(36).toUpperCase()}`;
   const fullCourse = {
-    id: course.id || `COURSE_${Date.now().toString(36).toUpperCase()}`,
-    code: course.code || course.id || `COURSE_${Date.now().toString(36).toUpperCase()}`,
+    id: newId,
+    code: course.code || newId,
     name: cleanName,
     teacher: String(course.teacher || '').trim(),
     color: course.color || '#1A5CFF',
     location: String(course.location || '').trim(),
     user_id: currentUser.value?.id || 'u_wangkai'
   };
-  await saveCourse(fullCourse);
-  courses.value = await listCourses();
+  if (existed) courses.value[idx] = fullCourse;
+  else courses.value.push(fullCourse);
+  writeFastSnapshot(currentUser.value?.id, { courses: courses.value });
+  showToast(existed ? `已更新课程「${cleanName}」` : `已添加课程「${cleanName}」`);
 
-  // 新增课程时自动加入当前用户的同课提醒列表
+  saveCourse(fullCourse);
   if (!existed && currentUser.value) {
     const curCourses = new Set(currentUser.value.courses || []);
     const key = fullCourse.code || fullCourse.id;
     if (!curCourses.has(key)) {
       curCourses.add(key);
       currentUser.value = { ...currentUser.value, courses: Array.from(curCourses) };
-      await syncUserProfileToCloud(currentUser.value, 'update_courses');
+      syncUserProfileToCloud(currentUser.value, 'update_courses');
     }
   }
-  showToast(existed ? `已更新课程「${cleanName}」` : `已添加课程「${cleanName}」`);
 }
 
 async function handleDeleteCourse(courseId) {
   const target = courses.value.find((c) => c.id === courseId);
   const ok = await nativeConfirm('删除课程', `确定删除「${target?.name || '该课程'}」吗？（已记录的日程或笔记不会丢失）`);
   if (!ok) return;
-  await deleteCourse(courseId);
-  courses.value = await listCourses();
+  courses.value = courses.value.filter((c) => c.id !== courseId);
+  writeFastSnapshot(currentUser.value?.id, { courses: courses.value });
+  showToast('已移除课程');
+  deleteCourse(courseId);
   if (currentUser.value) {
     const curCourses = new Set(currentUser.value.courses || []);
     curCourses.delete(target?.code || courseId);
     curCourses.delete(courseId);
     currentUser.value = { ...currentUser.value, courses: Array.from(curCourses) };
-    await syncUserProfileToCloud(currentUser.value, 'update_courses');
+    syncUserProfileToCloud(currentUser.value, 'update_courses');
   }
-  showToast('已移除课程');
 }
 
 async function handleSaveNote(note) {
@@ -1094,14 +1129,19 @@ async function handleAuthenticated(user) {
   feedFilter.value = 'all';
   selectedPost.value = null;
   searchQuery.value = '';
-  await loadLocalState();
+  const snap = readFastSnapshot(user.id);
+  courses.value = snap?.courses || [];
+  deadlines.value = snap?.deadlines || [];
+  exams.value = snap?.exams || [];
+  posts.value = snap?.posts?.length ? snap.posts : buildOfflineFallbackPosts(user.id);
   showToast(`欢迎回来，${user.name}`);
   if (!wsClient) {
     setupSocket();
   } else {
     wsClient.reconnect();
   }
-  Promise.all([fetchPosts(), scheduleUserAlarms()]).catch(() => {});
+  fetchPosts();
+  loadLocalState().then(() => scheduleUserAlarms());
 }
 
 async function handleLogout() {
@@ -1129,8 +1169,8 @@ async function handleUpdateProfile(updated) {
     avatar_text: (updated.avatar_text || updated.name || '友').trim().slice(-1)
   };
   currentUser.value = merged;
-  const res = await syncUserProfileToCloud(merged, 'update_profile');
-  showToast(res.synced ? '个人资料已更新并同步云端' : '个人资料已保存至本地');
+  showToast('个人资料已保存');
+  syncUserProfileToCloud(merged, 'update_profile');
 }
 
 async function handleToggleUserCourse(courseCode) {
@@ -1139,8 +1179,8 @@ async function handleToggleUserCourse(courseCode) {
   if (cur.has(courseCode)) cur.delete(courseCode);
   else cur.add(courseCode);
   currentUser.value = { ...currentUser.value, courses: Array.from(cur) };
-  await syncUserProfileToCloud(currentUser.value, 'update_courses');
   showToast('已更新同课提醒配置');
+  syncUserProfileToCloud(currentUser.value, 'update_courses');
 }
 
 function handleServerUrlUpdated(url) {
@@ -1214,11 +1254,15 @@ function setupSocket() {
           const notifTitle = `同课 DDL 提醒 · ${courseName}`;
           const notifBody = `${senderName} 提醒你关注：${p.title}`;
           showToast(`${notifTitle}：${p.title}`);
-          await sendNativeNotification(notifTitle, notifBody, 'urgent');
+          sendNativeNotification(notifTitle, notifBody, 'urgent');
         }
-        studyGroupRef.value?.reload?.();
+        if (p.senderId !== currentUser.value.id && p.author_id !== currentUser.value.id) {
+          studyGroupRef.value?.reloadDebounced?.();
+        }
       } else if (msg.type === 'post_created' || msg.type === 'post_updated' || msg.type === 'post_deleted') {
-        await fetchPosts();
+        if (msg.payload?.author_id !== currentUser.value?.id) {
+          fetchPosts();
+        }
         if (msg.type === 'post_deleted' && selectedPost.value?.id === msg.payload?.id) {
           closePostDetail();
         }
@@ -1248,16 +1292,18 @@ function setupSocket() {
         msg.type === 'outline_created' ||
         msg.type === 'outline_deleted'
       ) {
-        studyGroupRef.value?.reload?.();
+        if (msg.payload?.userId !== currentUser.value?.id && msg.payload?.author_id !== currentUser.value?.id) {
+          studyGroupRef.value?.reloadDebounced?.();
+        }
       } else if (msg.type === 'group_message_created') {
         const m = msg.payload;
-        studyGroupRef.value?.appendIncomingMessage?.(m);
         if (m && currentUser.value && m.sender_id !== currentUser.value.id) {
+          studyGroupRef.value?.appendIncomingMessage?.(m);
           if (activeView.value !== 'groups') {
             showToast(`[#${m.group_code} 群聊] ${m.sender_name}：${String(m.content || '').slice(0, 22)}`);
           }
           if (m.reply_to_name === currentUser.value.name) {
-            await sendNativeNotification(`学习组新回复 · #${m.group_code}`, `${m.sender_name}：${m.content}`, 'study');
+            sendNativeNotification(`学习组新回复 · #${m.group_code}`, `${m.sender_name}：${m.content}`, 'study');
           }
         }
       } else if (msg.type === 'group_message_deleted') {
@@ -1323,16 +1369,22 @@ function onAndroidBackButton(e) {
   }
 }
 
-onMounted(async () => {
-  await waitForDeviceReady();
-  await initLocalStorage();
-
+onMounted(() => {
   if (currentUser.value?.id) {
     setActiveStorageUser(currentUser.value.id);
-    await loadLocalState();
     setupSocket();
-    Promise.all([fetchPosts(), scheduleUserAlarms()]).catch(() => {});
+    fetchPosts();
   }
+
+  (async () => {
+    await waitForDeviceReady();
+    await initLocalStorage();
+    if (currentUser.value?.id) {
+      setActiveStorageUser(currentUser.value.id);
+      await loadLocalState();
+      scheduleUserAlarms();
+    }
+  })();
 
   unsubUrlResolved = onServerUrlResolved(() => {
     wsClient?.reconnect();

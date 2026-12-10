@@ -2,9 +2,35 @@
 // Cordova 环境优先使用 cordova-sqlite-storage；浏览器 H5 自动降级至 localStorage 同构存储。
 
 const LS_PREFIX = 'unipulse_db_v1_';
+const FAST_SNAP_PREFIX = 'unipulse_fast_snap_v1_';
+const SQLITE_SCHEMA_KEY = 'unipulse_sqlite_v3';
 let sqliteDb = null;
 let useSqlite = false;
 let activeUserId = 'u_wangkai';
+const memGroupCache = new Map();
+const groupPersistTimers = new Map();
+let memPostsCache = null;
+
+export function readFastSnapshot(userId) {
+  const uid = String(userId || activeUserId || 'u_wangkai').trim();
+  try {
+    const raw = localStorage.getItem(FAST_SNAP_PREFIX + uid);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeFastSnapshot(userId, partial) {
+  const uid = String(userId || activeUserId || 'u_wangkai').trim();
+  try {
+    const prev = readFastSnapshot(uid) || {};
+    const next = { ...prev, ...partial };
+    localStorage.setItem(FAST_SNAP_PREFIX + uid, JSON.stringify(next));
+  } catch {
+    // ignore quota errors
+  }
+}
 
 // 纯 JS UTF-8 SHA-256（避免非 HTTPS/旧 WebView 下 crypto.subtle 不可用，输出与服务端 Node crypto 完全一致）
 function sha256Hex(str) {
@@ -219,6 +245,10 @@ export async function initLocalStorage() {
       sqliteDb = window.sqlitePlugin.openDatabase({ name: 'unipulse.db', location: 'default' });
       useSqlite = true;
 
+      if (localStorage.getItem(SQLITE_SCHEMA_KEY) === '1') {
+        return { engine: 'sqlite' };
+      }
+
       const ddls = [
         `CREATE TABLE IF NOT EXISTS local_accounts (id TEXT PRIMARY KEY, student_no TEXT, name TEXT, password_hash TEXT, avatar_color TEXT, avatar_text TEXT, bio TEXT, courses_json TEXT, created_at INTEGER)`,
         `CREATE TABLE IF NOT EXISTS courses (id TEXT PRIMARY KEY, user_id TEXT DEFAULT 'u_wangkai', code TEXT, name TEXT, teacher TEXT, color TEXT, location TEXT)`,
@@ -229,9 +259,7 @@ export async function initLocalStorage() {
         `CREATE TABLE IF NOT EXISTS group_cache (key TEXT PRIMARY KEY, payload_json TEXT, updated_at INTEGER)`,
         `CREATE TABLE IF NOT EXISTS sync_queue (id TEXT PRIMARY KEY, action TEXT, endpoint TEXT, method TEXT, payload_json TEXT, created_at INTEGER)`
       ];
-      for (const sql of ddls) {
-        await execSql(sql);
-      }
+      await Promise.all(ddls.map((sql) => execSql(sql)));
       for (const alterSql of [
         "ALTER TABLE deadlines ADD COLUMN remind_before_min INTEGER DEFAULT 60",
         "ALTER TABLE courses ADD COLUMN user_id TEXT DEFAULT 'u_wangkai'",
@@ -279,6 +307,7 @@ export async function initLocalStorage() {
           await execSql('INSERT OR REPLACE INTO course_notes (id, user_id, course_id, title, image_path, image_data, ocr_text, tags, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', [n.id, 'u_wangkai', n.course_id, n.title, n.image_path, n.image_data, n.ocr_text, n.tags, n.created_at]);
         }
       }
+      localStorage.setItem(SQLITE_SCHEMA_KEY, '1');
       return { engine: 'sqlite' };
     } catch (err) {
       console.warn('SQLite init failed, falling back to localStorage:', err);
@@ -574,45 +603,87 @@ export async function deleteCourseNote(id) {
   lsSet('course_notes', lsGet('course_notes', []).filter((n) => !(n.id === id && (n.user_id || 'u_wangkai') === activeUserId)));
 }
 
-// ==================== Posts & Group Cache ====================
+// ==================== Posts & Group Cache (Write-Through Memory + Single-Tx Batch) ====================
 export async function cachePosts(posts) {
-  if (useSqlite) {
-    await execSql('DELETE FROM posts_cache');
+  memPostsCache = posts;
+  writeFastSnapshot(activeUserId, { posts: Array.isArray(posts) ? posts.slice(0, 24) : [] });
+  if (useSqlite && sqliteDb) {
     const now = Date.now();
-    for (const p of posts) {
-      await execSql('INSERT OR REPLACE INTO posts_cache (id, payload_json, updated_at) VALUES (?, ?, ?)', [p.id, JSON.stringify(p), now]);
-    }
-    return;
+    return new Promise((resolve) => {
+      sqliteDb.transaction(
+        (tx) => {
+          tx.executeSql('DELETE FROM posts_cache');
+          for (const p of posts) {
+            tx.executeSql('INSERT OR REPLACE INTO posts_cache (id, payload_json, updated_at) VALUES (?, ?, ?)', [
+              p.id,
+              JSON.stringify(p),
+              now
+            ]);
+          }
+        },
+        () => resolve(),
+        () => resolve()
+      );
+    });
   }
   lsSet('posts_cache', posts);
 }
 
 export async function getCachedPosts() {
+  if (Array.isArray(memPostsCache) && memPostsCache.length > 0) {
+    return memPostsCache;
+  }
   if (useSqlite) {
     const rows = rowsToArray(await execSql('SELECT payload_json FROM posts_cache ORDER BY updated_at DESC'));
-    return rows.map((r) => JSON.parse(r.payload_json));
+    memPostsCache = rows.map((r) => JSON.parse(r.payload_json));
+    return memPostsCache;
   }
-  return lsGet('posts_cache', []);
+  memPostsCache = lsGet('posts_cache', []);
+  return memPostsCache;
 }
 
 export async function setGroupCache(key, value) {
-  if (useSqlite) {
-    await execSql('INSERT OR REPLACE INTO group_cache (key, payload_json, updated_at) VALUES (?, ?, ?)', [key, JSON.stringify(value), Date.now()]);
-    return;
+  memGroupCache.set(key, value);
+  if (groupPersistTimers.has(key)) {
+    clearTimeout(groupPersistTimers.get(key));
   }
-  const map = lsGet('group_cache', {});
-  map[key] = value;
-  lsSet('group_cache', map);
+  const timer = setTimeout(() => {
+    groupPersistTimers.delete(key);
+    const val = memGroupCache.get(key);
+    if (useSqlite) {
+      execSql('INSERT OR REPLACE INTO group_cache (key, payload_json, updated_at) VALUES (?, ?, ?)', [
+        key,
+        JSON.stringify(val),
+        Date.now()
+      ]).catch(() => {});
+      return;
+    }
+    const map = lsGet('group_cache', {});
+    map[key] = val;
+    lsSet('group_cache', map);
+  }, 180);
+  groupPersistTimers.set(key, timer);
 }
 
 export async function getGroupCache(key, fallback = null) {
+  if (memGroupCache.has(key)) {
+    return memGroupCache.get(key);
+  }
   if (useSqlite) {
     const res = await execSql('SELECT payload_json FROM group_cache WHERE key = ?', [key]);
-    if (res.rows.length > 0) return JSON.parse(res.rows.item(0).payload_json);
+    if (res.rows.length > 0) {
+      const parsed = JSON.parse(res.rows.item(0).payload_json);
+      memGroupCache.set(key, parsed);
+      return parsed;
+    }
     return fallback;
   }
   const map = lsGet('group_cache', {});
-  return map[key] !== undefined ? map[key] : fallback;
+  if (map[key] !== undefined) {
+    memGroupCache.set(key, map[key]);
+    return map[key];
+  }
+  return fallback;
 }
 
 // ==================== Offline Sync Queue ====================

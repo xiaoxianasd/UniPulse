@@ -5,12 +5,17 @@
 </template>
 
 <script setup>
-import { onMounted, onUnmounted, ref } from 'vue';
+import { onMounted, onUnmounted, ref, watch } from 'vue';
+
+const props = defineProps({
+  paused: { type: Boolean, default: false }
+});
 
 const canvasRef = ref(null);
 
 let rafId = null;
 let paused = false;
+let lastFrameTs = 0;
 let width = 0;
 let height = 0;
 let dpr = 1;
@@ -97,7 +102,7 @@ function buildStaticBase(w, h, ratio) {
 function resizeCanvas() {
   const canvas = canvasRef.value;
   if (!canvas) return;
-  dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  dpr = window.cordova ? 1 : Math.min(window.devicePixelRatio || 1, 1.5);
   width = canvas.clientWidth || window.innerWidth + 56;
   height = canvas.clientHeight || window.innerHeight + 56;
   canvas.width = Math.floor(width * dpr);
@@ -107,10 +112,15 @@ function resizeCanvas() {
 }
 
 function renderFrame(ts) {
-  if (paused) {
+  if (paused || props.paused) {
     rafId = null;
     return;
   }
+  if (window.cordova && lastFrameTs && ts - lastFrameTs < 32) {
+    rafId = requestAnimationFrame(renderFrame);
+    return;
+  }
+  lastFrameTs = ts;
   const canvas = canvasRef.value;
   if (!canvas || !staticBgCanvas) {
     rafId = requestAnimationFrame(renderFrame);
@@ -349,17 +359,25 @@ function onPointerMove(e) {
   targetPY = -ny * 9;
 }
 
-function onVisibilityChange() {
-  if (document.hidden) {
+function syncPauseState() {
+  const shouldStop = document.hidden || props.paused;
+  if (shouldStop) {
     paused = true;
     if (rafId) {
       cancelAnimationFrame(rafId);
       rafId = null;
     }
-  } else if (paused) {
+  } else if (paused || !rafId) {
     paused = false;
+    lastFrameTs = 0;
     rafId = requestAnimationFrame(renderFrame);
   }
+}
+
+watch(() => props.paused, syncPauseState);
+
+function onVisibilityChange() {
+  syncPauseState();
 }
 
 function updateByScroll(scrollTop) {
@@ -372,7 +390,7 @@ onMounted(() => {
   window.addEventListener('deviceorientation', onOrientation, { passive: true });
   window.addEventListener('pointermove', onPointerMove, { passive: true });
   document.addEventListener('visibilitychange', onVisibilityChange);
-  rafId = requestAnimationFrame(renderFrame);
+  syncPauseState();
 });
 
 onUnmounted(() => {

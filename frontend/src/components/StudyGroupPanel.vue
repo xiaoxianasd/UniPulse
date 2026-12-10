@@ -429,6 +429,15 @@ const joinCode = ref('');
 const outlineCourseFilter = ref('');
 const nowTs = ref(Date.now());
 let countdownTimer = null;
+let reloadTimer = null;
+
+function reloadDebounced() {
+  if (reloadTimer) clearTimeout(reloadTimer);
+  reloadTimer = setTimeout(() => {
+    reloadTimer = null;
+    loadAll();
+  }, 350);
+}
 
 const chatInput = ref('');
 const chatCourseCode = ref('');
@@ -705,9 +714,8 @@ async function sendChatImage() {
 async function sendChatMessage(customPayload = null) {
   const text = customPayload ? (customPayload.content || '[图片]') : chatInput.value.trim();
   const hasImage = Boolean(customPayload?.imageData);
-  if ((!text && !hasImage) || sendingMsg.value) return;
+  if (!text && !hasImage) return;
 
-  sendingMsg.value = true;
   const code = activeCode.value;
   const msgId = `gmsg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   const courseCode = customPayload ? (customPayload.courseCode || '') : chatCourseCode.value;
@@ -735,61 +743,58 @@ async function sendChatMessage(customPayload = null) {
   };
 
   messages.value.push(localMsg);
-  await setGroupCache(`msgs_${code}`, messages.value);
+  setGroupCache(`msgs_${code}`, messages.value);
   if (!customPayload) {
     chatInput.value = '';
     replyTarget.value = null;
   }
-  await scrollChatToBottom();
+  scrollChatToBottom();
 
-  try {
-    const res = await apiWithOfflineQueue(
-      'send_group_msg',
-      `/api/groups/${encodeURIComponent(code)}/messages`,
-      'POST',
-      {
-        id: msgId,
-        senderId: localMsg.sender_id,
-        senderName: localMsg.sender_name,
-        avatarText: localMsg.avatar_text,
-        avatarColor: localMsg.avatar_color,
-        courseCode: localMsg.course_code,
-        courseName: localMsg.course_name,
-        msgType: localMsg.msg_type,
-        refTitle: localMsg.ref_title,
-        imageData: localMsg.image_data,
-        content: localMsg.content,
-        replyToId: localMsg.reply_to_id,
-        replyToName: localMsg.reply_to_name,
-        replyPreview: localMsg.reply_preview
-      }
-    );
+  apiWithOfflineQueue(
+    'send_group_msg',
+    `/api/groups/${encodeURIComponent(code)}/messages`,
+    'POST',
+    {
+      id: msgId,
+      senderId: localMsg.sender_id,
+      senderName: localMsg.sender_name,
+      avatarText: localMsg.avatar_text,
+      avatarColor: localMsg.avatar_color,
+      courseCode: localMsg.course_code,
+      courseName: localMsg.course_name,
+      msgType: localMsg.msg_type,
+      refTitle: localMsg.ref_title,
+      imageData: localMsg.image_data,
+      content: localMsg.content,
+      replyToId: localMsg.reply_to_id,
+      replyToName: localMsg.reply_to_name,
+      replyPreview: localMsg.reply_preview
+    }
+  ).then((res) => {
     if (res.synced && res.data?.message) {
       const idx = messages.value.findIndex((m) => m.id === msgId);
       if (idx >= 0) messages.value[idx] = res.data.message;
-      await setGroupCache(`msgs_${code}`, messages.value);
+      setGroupCache(`msgs_${code}`, messages.value);
     } else if (!res.synced) {
       emit('queue-updated');
       emit('toast', '当前离线，消息已本地保存并加入同步队列');
     }
-  } finally {
-    sendingMsg.value = false;
-  }
+  });
 }
 
 async function recallMessage(msg) {
   const ok = await nativeConfirm('撤回消息', '确定撤回并删除这条群聊消息吗？');
   if (!ok) return;
+  const code = activeCode.value;
   messages.value = messages.value.filter((m) => m.id !== msg.id);
-  await setGroupCache(`msgs_${activeCode.value}`, messages.value);
-  await apiWithOfflineQueue(
+  setGroupCache(`msgs_${code}`, messages.value);
+  emit('toast', '消息已撤回');
+  apiWithOfflineQueue(
     'delete_group_msg',
-    `/api/groups/${encodeURIComponent(activeCode.value)}/messages/${encodeURIComponent(msg.id)}`,
+    `/api/groups/${encodeURIComponent(code)}/messages/${encodeURIComponent(msg.id)}`,
     'DELETE',
     {}
-  );
-  emit('queue-updated');
-  emit('toast', '消息已撤回');
+  ).then(() => emit('queue-updated'));
 }
 
 async function appendIncomingMessage(incoming) {
@@ -952,6 +957,7 @@ async function submitSharedDdl() {
     courseCode = cname;
     courseName = cname;
   }
+  const code = activeCode.value;
   const dueAt = new Date(ddlForm.dueStr).getTime() || Date.now() + 24 * 3600 * 1000;
   const payload = {
     courseCode,
@@ -965,7 +971,7 @@ async function submitSharedDdl() {
   };
   const optimistic = {
     id: `sddl_local_${Date.now()}`,
-    group_code: activeCode.value,
+    group_code: code,
     course_code: payload.courseCode,
     course_name: payload.courseName,
     title: payload.title,
@@ -978,45 +984,50 @@ async function submitSharedDdl() {
     sameCourseMembers: [props.currentUser.name],
     completedByMe: false
   };
-  const res = await apiWithOfflineQueue('add_shared_ddl', `/api/groups/${encodeURIComponent(activeCode.value)}/ddls`, 'POST', payload);
+  sharedDdls.value.unshift(optimistic);
+  setGroupCache(`ddls_${code}`, sharedDdls.value);
   ddlForm.title = '';
   ddlForm.note = '';
   ddlForm.customCourseName = '';
   showComposer.value = false;
-  if (res.synced) {
-    emit('toast', '已发布并实时推送给同课组员');
-    await loadGroupDetails(activeCode.value);
-  } else {
-    sharedDdls.value.unshift(optimistic);
-    await setGroupCache(`ddls_${activeCode.value}`, sharedDdls.value);
-    emit('queue-updated');
-    emit('toast', '当前离线，已保存本地并将在联网后同步推送');
-  }
+  emit('toast', '已发布同课 DDL');
+
+  apiWithOfflineQueue('add_shared_ddl', `/api/groups/${encodeURIComponent(code)}/ddls`, 'POST', payload).then((res) => {
+    if (res.synced && res.data?.ddl) {
+      const idx = sharedDdls.value.findIndex((item) => item.id === optimistic.id);
+      if (idx >= 0) {
+        sharedDdls.value[idx] = { ...optimistic, ...res.data.ddl };
+      }
+      setGroupCache(`ddls_${code}`, sharedDdls.value);
+    } else if (!res.synced) {
+      emit('queue-updated');
+    }
+  });
 }
 
 async function deleteSharedDdl(d) {
   const ok = await nativeConfirm('删除同课 DDL', `确定删除「${d.title}」吗？`);
   if (!ok) return;
+  const code = activeCode.value;
   sharedDdls.value = sharedDdls.value.filter((item) => item.id !== d.id);
-  await setGroupCache(`ddls_${activeCode.value}`, sharedDdls.value);
-  await apiWithOfflineQueue('delete_shared_ddl', `/api/shared-ddls/${encodeURIComponent(d.id)}`, 'DELETE', {});
-  emit('queue-updated');
+  setGroupCache(`ddls_${code}`, sharedDdls.value);
   emit('toast', '已删除同课 DDL');
+  apiWithOfflineQueue('delete_shared_ddl', `/api/shared-ddls/${encodeURIComponent(d.id)}`, 'DELETE', {}).then(() => {
+    emit('queue-updated');
+  });
 }
 
 async function toggleSharedDdl(d) {
+  const code = activeCode.value;
   d.completedByMe = !d.completedByMe;
   d.completedCount = Math.max(0, (d.completedCount || 0) + (d.completedByMe ? 1 : -1));
-  await setGroupCache(`ddls_${activeCode.value}`, sharedDdls.value);
-  const res = await apiWithOfflineQueue('toggle_shared_ddl', `/api/shared-ddls/${encodeURIComponent(d.id)}/toggle`, 'POST', {
+  setGroupCache(`ddls_${code}`, sharedDdls.value);
+  apiWithOfflineQueue('toggle_shared_ddl', `/api/shared-ddls/${encodeURIComponent(d.id)}/toggle`, 'POST', {
     userId: props.currentUser.id,
     userName: props.currentUser.name
+  }).then((res) => {
+    if (!res.synced) emit('queue-updated');
   });
-  if (res.synced) {
-    await loadGroupDetails(activeCode.value);
-  } else {
-    emit('queue-updated');
-  }
 }
 
 async function remindClassmates(d) {
@@ -1062,6 +1073,7 @@ async function submitOutline() {
     courseCode = cname;
     courseName = cname;
   }
+  const code = activeCode.value;
   const payload = {
     courseCode,
     courseName,
@@ -1071,43 +1083,49 @@ async function submitOutline() {
     authorId: props.currentUser.id,
     authorName: props.currentUser.name
   };
-  const res = await apiWithOfflineQueue('add_outline', `/api/groups/${encodeURIComponent(activeCode.value)}/outlines`, 'POST', payload);
+  const optimistic = {
+    id: `out_local_${Date.now()}`,
+    group_code: code,
+    course_code: payload.courseCode,
+    course_name: payload.courseName,
+    title: payload.title,
+    summary: payload.summary,
+    content_md: payload.contentMd,
+    author_id: payload.authorId,
+    author_name: payload.authorName,
+    likes: 0,
+    created_at: Date.now()
+  };
+  outlines.value.unshift(optimistic);
+  setGroupCache(`outlines_${code}`, outlines.value);
   outlineForm.title = '';
   outlineForm.summary = '';
   outlineForm.contentMd = '';
   outlineForm.customCourseName = '';
   showComposer.value = false;
-  if (res.synced) {
-    emit('toast', '复习大纲已分享到学习组');
-    await loadGroupDetails(activeCode.value);
-  } else {
-    outlines.value.unshift({
-      id: `out_local_${Date.now()}`,
-      group_code: activeCode.value,
-      course_code: payload.courseCode,
-      course_name: payload.courseName,
-      title: payload.title,
-      summary: payload.summary,
-      content_md: payload.contentMd,
-      author_id: payload.authorId,
-      author_name: payload.authorName,
-      likes: 0,
-      created_at: Date.now()
-    });
-    await setGroupCache(`outlines_${activeCode.value}`, outlines.value);
-    emit('queue-updated');
-    emit('toast', '当前离线，复习大纲已本地保存并加入同步队列');
-  }
+  emit('toast', '复习大纲已分享到学习组');
+
+  apiWithOfflineQueue('add_outline', `/api/groups/${encodeURIComponent(code)}/outlines`, 'POST', payload).then((res) => {
+    if (res.synced && res.data?.outline) {
+      const idx = outlines.value.findIndex((item) => item.id === optimistic.id);
+      if (idx >= 0) outlines.value[idx] = res.data.outline;
+      setGroupCache(`outlines_${code}`, outlines.value);
+    } else if (!res.synced) {
+      emit('queue-updated');
+    }
+  });
 }
 
 async function deleteOutline(o) {
   const ok = await nativeConfirm('删除复习大纲', `确定删除「${o.title}」吗？`);
   if (!ok) return;
+  const code = activeCode.value;
   outlines.value = outlines.value.filter((item) => item.id !== o.id);
-  await setGroupCache(`outlines_${activeCode.value}`, outlines.value);
-  await apiWithOfflineQueue('delete_outline', `/api/outlines/${encodeURIComponent(o.id)}`, 'DELETE', {});
-  emit('queue-updated');
+  setGroupCache(`outlines_${code}`, outlines.value);
   emit('toast', '已删除复习大纲');
+  apiWithOfflineQueue('delete_outline', `/api/outlines/${encodeURIComponent(o.id)}`, 'DELETE', {}).then(() => {
+    emit('queue-updated');
+  });
 }
 
 async function likeOutline(o) {
@@ -1151,7 +1169,8 @@ onMounted(() => {
 
 onUnmounted(() => {
   if (countdownTimer) clearInterval(countdownTimer);
+  if (reloadTimer) clearTimeout(reloadTimer);
 });
 
-defineExpose({ reload: loadAll, appendIncomingMessage, removeIncomingMessage });
+defineExpose({ reload: loadAll, reloadDebounced, appendIncomingMessage, removeIncomingMessage });
 </script>

@@ -1,7 +1,8 @@
 // Cordova 官方插件与自研 Java 原生插件统一桥接层
-export function waitForDeviceReady(timeoutMs = 6000) {
+export function waitForDeviceReady(timeoutMs = 2500) {
   return new Promise((resolve) => {
-    if (window.__cordovaReady) {
+    if (window.__cordovaReady || window.sqlitePlugin || window.UniPulseNative) {
+      window.__cordovaReady = true;
       resolve(true);
       return;
     }
